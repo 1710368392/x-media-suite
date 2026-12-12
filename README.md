@@ -22,6 +22,10 @@
 </p>
 
 <p align="center">
+  简体中文 · <a href="./README.en.md">English</a>
+</p>
+
+<p align="center">
   <a href="#功能">功能</a> ·
   <a href="#安装">安装</a> ·
   <a href="#使用">使用</a> ·
@@ -56,7 +60,6 @@
 - **文件名模板.** `{user-name}` `{user-id}` `{status-id}` `{date-time}` `{full-text}` `{file-type}` `{file-name}` `{file-ext}` 自由组合，下方实时预览。
 - **下载记录.** 成功下载过的帖子记在本地，批量时自动跳过；支持导出 / 导入 JSON 做迁移。
 - **跟随明暗主题.** 读取 X 当前主题，深浅两套配色自动切换，无需手动设置。
-- **三语界面.** 跟随 X 的界面语言切换中文 / English / 日本語。
 
 <p align="center">
   <picture>
@@ -212,7 +215,7 @@ X 的前端结构变动可能导致按钮定位失效。请先确认脚本是最
 | 浏览器 | Chrome / Edge / Firefox / Safari（需支持用户脚本管理器） |
 | 管理器 | Tampermonkey、Violentmonkey |
 | 站点 | `x.com`、`twitter.com` 及其子域 |
-| 界面语言 | 中文 / English / 日本語 |
+| 界面语言 | 中文；批量工具栏与下载提示会跟随 X 的界面语言 |
 
 ## 反馈
 
