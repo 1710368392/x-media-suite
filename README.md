@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <img src="assets/logo-light.svg" width="80" height="80" alt="X 媒体下载套件">
-  </picture>
+  <img src="assets/banner.png" width="320" alt="X 媒体下载套件">
 </p>
 
 <h1 align="center">X 媒体下载套件</h1>
@@ -34,10 +31,6 @@
 </p>
 
 一个跑在浏览器里的 X / Twitter 媒体下载器。它不依赖任何服务器——脚本在页面里直接拿到图片与视频的真实地址，交给浏览器下载，设置和下载记录只留在你自己的机器上。
-
-<p align="center">
-  <img src="assets/banner.jpg" width="280" alt="X 媒体下载套件插画">
-</p>
 
 ## 功能
 
