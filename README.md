@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.0-0a66c2?style=flat-square" alt="Version 1.0.0">
+  <img src="https://img.shields.io/badge/version-1.0.1-0a66c2?style=flat-square" alt="Version 1.0.1">
   <img src="https://img.shields.io/badge/license-MIT-0a66c2?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/%E7%AE%A1%E7%90%86%E5%99%A8-Tampermonkey%20%7C%20Violentmonkey-0a66c2?style=flat-square" alt="用户脚本管理器">
   <img src="https://img.shields.io/badge/%E7%AB%99%E7%82%B9-x.com%20%7C%20twitter.com-0a66c2?style=flat-square" alt="适配站点">

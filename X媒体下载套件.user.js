@@ -1,10 +1,14 @@
 // ==UserScript==
 // @name         X 媒体下载套件
 // @namespace    x-media-suite
-// @version      1.0.0
+// @version      1.0.1
 // @description  X Media Suite v1.0: save post photos and videos in one click, auto-download on like, cursor-based Likes batch with resume, original-photo downloads from the viewer and profile grid, a draggable download panel grouped by day with per-file and per-day retries, and five settings sections that apply only after clicking Done. Theme-aware; all records stay local.
 // @description:zh-CN  X 媒体下载套件 v1.0：一键保存推文图片与视频，支持点赞自动下载、喜欢列表游标批量与断点续抓；照片页原图下载（单图角标、查看器、勾选批量、整页自动全下）支持暂停与继续；左下角可拖拽缩放的下载面板按日分组管理任务，支持单文件/整帖/按日重试、取消、删除与下载历史同步；设置分下载与速度、文件命名、批量图片、下载记录、关于五区，改动点击「完成」才生效、「取消」即丢弃；自动跟随 X 明暗主题，所有记录仅保存在本机浏览器。
 // @author       糖心月
+// @homepageURL  https://github.com/1710368392/x-media-suite
+// @supportURL   https://github.com/1710368392/x-media-suite/issues
+// @updateURL    https://raw.githubusercontent.com/1710368392/x-media-suite/main/X%E5%AA%92%E4%BD%93%E4%B8%8B%E8%BD%BD%E5%A5%97%E4%BB%B6.user.js
+// @downloadURL  https://raw.githubusercontent.com/1710368392/x-media-suite/main/X%E5%AA%92%E4%BD%93%E4%B8%8B%E8%BD%BD%E5%A5%97%E4%BB%B6.user.js
 // @match        https://x.com/*
 // @match        https://*.x.com/*
 // @match        https://twitter.com/*
@@ -31,7 +35,7 @@
     'use strict';
 
     // Single source of truth for the version, used by the header and runtime messages.
-    const SCRIPT_VERSION = '1.0.0';
+    const SCRIPT_VERSION = '1.0.1';
 
     // === Visual kit: Lucide 1.89.0 icons (MIT), inlined for offline/CSP safety ===
     const ICONS = {
@@ -4358,6 +4362,15 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
       let dock, panel, listNode, filterButtons = [], filter = 'all', sortKey = 'recent', open = false;
       const collapsed = new Set();
       let clickAway, suppressClickAway = false;
+      // Overlays that belong to the suite itself. Interacting with any of them
+      // must not count as "clicked outside the panel", otherwise opening the
+      // panel and then pausing a batch would close it.
+      const OWN_UI = [
+        '.tmd-settings', 'dialog', '.tmd-bulk-widget', '.tmd-bulk-progress',
+        '.tmd-toast-item', '.xmd-progress-stack', '.xmd-float', '.xmd-grid-pill',
+        '.xmd-batch-bar', '.xmd-grid-badge', '.xmd-pick-label', '.xmd-pick',
+        '.xmd-marquee', '.xmd-confetti'
+      ].join(', ');
       // Panel geometry is user-adjustable (drag to move, corner grips to resize)
       // and remembered; the CSS clamps everything to the viewport.
       const LAYOUT_KEY = 'panel_layout';
@@ -4507,13 +4520,25 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         });
         clickAway = event => {
           if (!open || suppressClickAway) return;
-          if (panel.contains(event.target) || dock.contains(event.target)) return;
-          // Interactions inside the settings dialog must not dismiss the panel.
-          if (event.target.closest && event.target.closest('.tmd-settings, dialog')) return;
+          // Only a real user click may dismiss the panel. Saving a file creates
+          // an <a download> and calls click() on it; that synthetic click bubbles
+          // to document and used to close the panel every time a file finished.
+          if (event.isTrusted === false) return;
+          const target = event.target;
+          if (!target || !target.closest) return;
+          if (panel.contains(target) || dock.contains(target)) return;
+          // The suite's own overlays are used alongside the panel, not instead of it.
+          if (target.closest(OWN_UI)) return;
           closePanel();
         };
         document.addEventListener('click', clickAway, true);
-        document.addEventListener('keydown', event => { if (open && event.key === 'Escape') closePanel(); });
+        document.addEventListener('keydown', event => {
+          if (!open || event.key !== 'Escape') return;
+          // A modal dialog owns Escape while it is open, so dismissing the
+          // settings must not take the panel down with it.
+          if (document.querySelector('dialog[open]')) return;
+          closePanel();
+        });
         window.addEventListener('resize', () => { if (open) position(); });
         downloader.subscribe(render);
         photoTasks.subscribe(render);
@@ -4951,7 +4976,10 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         showInTopLayer();
         void panel.offsetHeight;
         panel.classList.add('open');
-        dock.classList.add('xmd-dock-hidden');
+        // Hide the dock through the downloader, not by touching its class: every
+        // progress update re-applies the module's own flag, which would pop the
+        // dock back into view underneath the open panel.
+        downloader.setNotifierHidden(true);
         open = true;
         render();
       }
@@ -4964,7 +4992,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         setTimeout(() => {
           if (open) return;
           hideFromTopLayer();
-          dock.classList.remove('xmd-dock-hidden');
+          downloader.setNotifierHidden(false);
         }, 200);
       }
       function toggle() { if (open) closePanel(); else openPanel(); }
