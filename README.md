@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="X 媒体下载套件" width="360">
+</p>
+
 # X 媒体下载套件
 
 一个用于 X / Twitter 的油猴脚本：保存推文图片和视频、批量下载喜欢列表与照片页原图，并把所有下载任务放进一个可拖拽的面板里管理。
