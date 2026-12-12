@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 媒体下载套件
 // @namespace    x-media-suite
-// @version      1.0.1
+// @version      1.1.0
 // @description  X Media Suite v1.0: save post photos and videos in one click, auto-download on like, cursor-based Likes batch with resume, original-photo downloads from the viewer and profile grid, a draggable download panel grouped by day with per-file and per-day retries, and five settings sections that apply only after clicking Done. Theme-aware; all records stay local.
 // @description:zh-CN  X 媒体下载套件 v1.0：一键保存推文图片与视频，支持点赞自动下载、喜欢列表游标批量与断点续抓；照片页原图下载（单图角标、查看器、勾选批量、整页自动全下）支持暂停与继续；左下角可拖拽缩放的下载面板按日分组管理任务，支持单文件/整帖/按日重试、取消、删除与下载历史同步；设置分下载与速度、文件命名、批量图片、下载记录、关于五区，改动点击「完成」才生效、「取消」即丢弃；自动跟随 X 明暗主题，所有记录仅保存在本机浏览器。
 // @author       糖心月
@@ -35,7 +35,7 @@
     'use strict';
 
     // Single source of truth for the version, used by the header and runtime messages.
-    const SCRIPT_VERSION = '1.0.1';
+    const SCRIPT_VERSION = '1.1.0';
 
     // === Visual kit: Lucide 1.89.0 icons (MIT), inlined for offline/CSP safety ===
     const ICONS = {
@@ -1779,11 +1779,17 @@ const TMD = (function () {
     // images it skipped; expose the collector rather than leaving a bare call
     // that resolves to an undefined identifier at runtime.
     collectSkipped,
+    // UI copy for modules that live outside this IIFE (download panel, progress
+    // stack, settings dialog). Resolved lazily because the panel is built before
+    // init() gets a chance to run, and it still has to read the right language.
+    strings: function () {
+      if (!lang) lang = this.resolveLanguage();
+      return lang;
+    },
     init: async function () {
       const menuLocale = navigator.language || 'en';
-      const pageLocale = document.documentElement.lang || menuLocale;
       GM_registerMenuCommand((this.language[menuLocale] || this.language[menuLocale.split('-')[0]] || this.language.en).settings, this.settings);
-      lang = this.language[pageLocale] || this.language[pageLocale.split('-')[0]] || this.language.en;
+      lang = this.resolveLanguage();
       host = location.hostname;
       history = this.storage_obsolete();
       if (history.length) {
@@ -2592,7 +2598,7 @@ const TMD = (function () {
       // About entries use the illustration.
       el(brand, 'span', undefined, 'xmd-brand-mark').innerHTML = BRAND_X;
       const brandText = el(brand, 'div', undefined, 'xmd-brand-text');
-      el(brandText, 'h2', lang.dialog.title, '').id = 'tmd-settings-title';
+      el(brandText, 'h2', lang.settings.title, '').id = 'tmd-settings-title';
       // Header tools: status line + the dialog actions. There is no close X —
       // 完成 commits, 取消 discards, and Esc behaves like 取消.
       const tools = el(header, 'div', undefined, 'xmd-head-tools');
@@ -2691,27 +2697,27 @@ const TMD = (function () {
         return node;
       };
 
-      const speed = section('speed', '下载与速度', 'gauge');
-      const interval = field(speed, '文件启动间隔（秒）', 'number', 'download_interval');
+      const speed = section('speed', lang.settings.sections.speed, 'gauge');
+      const interval = field(speed, lang.settings.interval, 'number', 'download_interval');
       interval.min = '1'; interval.max = '3600'; interval.step = '0.5';
       interval.onchange = () => {
         const value = normalizeDownloadInterval(interval.value);
         interval.value = value;
         draft.download_interval = value;
       };
-      checkbox(speed, '图片优先保存为 PNG（源图不支持时自动回退）', 'prefer_png');
+      checkbox(speed, lang.settings.preferPng, 'prefer_png');
       checkbox(speed, lang.dialog.auto_download_on_like, 'auto_download_on_like');
       checkbox(speed, lang.dialog.show_sensitive, 'show_sensitive');
 
-      const naming = section('naming', '文件命名', 'file-text');
+      const naming = section('naming', lang.settings.sections.naming, 'file-text');
       const pattern = el(naming, 'textarea');
       pattern.setAttribute('aria-label', lang.dialog.pattern);
       pattern.value = draft.filename;
       pattern.rows = 3;
       const preview = el(naming, 'div', undefined, 'xmd-preview');
       const previewName = () => {
-        const sample = {'user-name':'示例用户','user-id':'example','status-id':'1234567890',
-          'full-text':'示例推文','file-type':'photo','file-name':'ABC123','file-ext':'jpg'};
+        const sample = {'user-name':lang.settings.sampleUser,'user-id':'example','status-id':'1234567890',
+          'full-text':lang.settings.sampleText,'file-type':'photo','file-name':'ABC123','file-ext':'jpg'};
         const stem = String(pattern.value || '')
           .replace(/{([^{}:]+)(:[^{}]+)?}/g, (match, key, format) => {
             if (key === 'date-time' || key === 'date-time-local') {
@@ -2720,7 +2726,7 @@ const TMD = (function () {
             return sample[key] ?? '';
           })
           .replace(/[\\/|<>*?:"\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim();
-        preview.innerHTML = icon('file-text', 15) + '<span>示例：' + (stem || '1234567890') + (pattern.value.includes('{file-ext}') ? '' : '.jpg') + '</span>';
+        preview.innerHTML = icon('file-text', 15) + '<span>' + lang.settings.preview + (stem || '1234567890') + (pattern.value.includes('{file-ext}') ? '' : '.jpg') + '</span>';
       };
       const updatePattern = () => { draft.filename = pattern.value; previewName(); };
       pattern.oninput = updatePattern;
@@ -2728,10 +2734,10 @@ const TMD = (function () {
       previewName();
       const presets = el(naming, 'div', undefined, 'tmd-settings-actions');
       for (const [label, value] of [
-        ['默认', filename],
-        ['简洁', '{user-name}-{date-time:YYYYMMDD}-{status-id}'],
-        ['作者+时间', '{user-id}-{date-time:YYYYMMDD-HHmmss}-{status-id}'],
-        ['仅日期', '{date-time:YYYYMMDD-HHmmss}']
+        [lang.settings.presets.default, filename],
+        [lang.settings.presets.simple, '{user-name}-{date-time:YYYYMMDD}-{status-id}'],
+        [lang.settings.presets.authorTime, '{user-id}-{date-time:YYYYMMDD-HHmmss}-{status-id}'],
+        [lang.settings.presets.dateOnly, '{date-time:YYYYMMDD-HHmmss}']
       ]) {
         button(presets, label, () => { pattern.value = value; updatePattern(); });
       }
@@ -2743,8 +2749,8 @@ const TMD = (function () {
         });
       }
 
-      const filters = section('filters', '批量图片', 'list-filter');
-      checkbox(filters, '下载到上次下载位置即停止', 'stop_at_previous');
+      const filters = section('filters', lang.settings.sections.filters, 'list-filter');
+      checkbox(filters, lang.settings.stopAtPrevious, 'stop_at_previous');
       // Each value field shares a row with the switch that enables it, so the
       // two controls read as one setting instead of two unrelated rows.
       const inlineField = (label, toggleKey, fieldKey, type, normalize) => {
@@ -2776,9 +2782,9 @@ const TMD = (function () {
         'consecutive_skip_limit', 'number', normalizeConsecutiveSkipLimit);
       limit.min = '1'; limit.step = '1';
 
-      const records = section('records', '下载记录', 'database');
+      const records = section('records', lang.settings.sections.records, 'database');
       checkbox(records, lang.dialog.save_history, 'save_history');
-      checkbox(records, '已下载项是否重新拉取', 'confirm_redownload');
+      checkbox(records, lang.settings.confirmRedownload, 'confirm_redownload');
       const recordActions = el(records, 'div', undefined, 'tmd-settings-actions');
       button(recordActions, lang.dialog.export_history, () => {
         const statusIds = [...new Set(history.map(String).filter(id => /^\d+$/.test(id)))];
@@ -2807,7 +2813,7 @@ const TMD = (function () {
         } catch (error) { say(lang.dialog.history_import_failed); }
         finally { file.value = ''; }
       };
-      button(recordActions, '清除下载记录', async () => {
+      button(recordActions, lang.settings.clearHistory, async () => {
         if (!confirm(lang.dialog.clear_confirm)) return;
         try {
           const clear = storageChain.then(async () => {
@@ -2817,20 +2823,20 @@ const TMD = (function () {
           storageChain = clear.catch(() => {});
           await clear;
           TMD.history.changed();
-          say('下载记录已清除；批量续抓进度保留');
-        } catch (error) { say('清除失败：' + error.message); }
+          say(lang.settings.historyCleared);
+        } catch (error) { say(lang.settings.clearFailed + error.message); }
       }, false, 'trash-2');
 
       // About sits at the foot of the rail. Its tab carries the app art rather
       // than a line glyph, so the icon there has to replace the default markup.
-      const about = section('about', '关于', 'info', true);
+      const about = section('about', lang.settings.sections.about, 'info', true);
       // The rail already labels this panel, so the card skips its own heading
       // and opens straight on the identity block.
       about.querySelector('.xmd-card-head').remove();
       const aboutTab = sections[sections.length - 1].tab;
       aboutTab.innerHTML = '';
       el(aboutTab, 'span', undefined, 'xmd-nav-art').appendChild(brandImage(14));
-      el(aboutTab, 'span', '关于');
+      el(aboutTab, 'span', lang.settings.sections.about);
 
       const hero = el(about, 'div', undefined, 'xmd-about-hero');
       // The avatar doubles as the author's profile link: hovering lays a scrim
@@ -2842,8 +2848,8 @@ const TMD = (function () {
         heroArt.href = AUTHOR_GITHUB;
         heroArt.target = '_blank';
         heroArt.rel = 'noopener noreferrer';
-        heroArt.title = '打开作者的 GitHub 主页';
-        heroArt.setAttribute('aria-label', '打开作者的 GitHub 主页');
+        heroArt.title = lang.settings.about.openGithub;
+        heroArt.setAttribute('aria-label', lang.settings.about.openGithub);
       }
       const heroText = el(hero, 'div', undefined, 'xmd-about-text');
       el(heroText, 'h4', 'X 媒体下载套件');
@@ -2852,23 +2858,23 @@ const TMD = (function () {
         el(row, 'span', key, 'xmd-about-key');
         el(row, 'span', value, 'xmd-about-val');
       };
-      fact('作者', '糖心月');
-      fact('版本', 'v' + SCRIPT_VERSION);
-      fact('许可', 'MIT');
-      fact('适配站点', 'x.com / twitter.com');
+      fact(lang.settings.about.author, '糖心月');
+      fact(lang.settings.about.version, 'v' + SCRIPT_VERSION);
+      fact(lang.settings.about.license, 'MIT');
+      fact(lang.settings.about.sites, 'x.com / twitter.com');
 
       const finish = () => { dialog.close(); };
-      button(headActions, '恢复默认', () => {
-        if (!confirm('恢复所有设置为默认值？点击「完成」后才会生效。')) return;
+      button(headActions, lang.settings.restore, () => {
+        if (!confirm(lang.settings.restoreConfirm)) return;
         Object.assign(draft, DEFAULTS);
         for (const control of controls) control.sync(draft[control.key]);
         date.disabled = !draft.stop_before_date_enabled;
         limit.disabled = !draft.consecutive_skip_limit_enabled;
-        say('已恢复默认，点击「完成」后生效');
+        say(lang.settings.restoreDone);
       }, false, 'rotate-ccw');
-      button(headActions, '取消', finish);
+      button(headActions, lang.settings.cancel, finish);
       let committing = false;
-      const done = button(headActions, '完成', async () => {
+      const done = button(headActions, lang.settings.done, async () => {
         if (committing) return;
         committing = true;
         done.disabled = true;
@@ -2878,7 +2884,7 @@ const TMD = (function () {
         } catch (error) {
           committing = false;
           done.disabled = false;
-          say('保存失败：' + (error.message || error));
+          say(lang.settings.saveFailed + (error.message || error));
         }
       }, true, 'check');
       // showModal() makes the page inert but Chrome still forwards wheel events
@@ -3424,16 +3430,17 @@ const TMD = (function () {
         },
         update: function() {
           if (!notifier) {
+            const D = mediaDownloader.strings().dock;
             notifier = document.createElement('div');
             notifier.title = 'X 媒体下载套件';
             notifier.classList.add('tmd-notifier');
             // Stable class hooks keep the indicator order reliable across rebuilds.
             notifier.innerHTML =
-              '<label class="xmd-ni-fail" title="累计失败（点击清零）">' + icon('circle-alert', 14) + '<b>0</b></label>' +
-              '<label class="xmd-ni-queue" title="排队中">' + icon('gauge', 14) + '<b>0</b></label>' +
-              '<label class="xmd-ni-active" title="正在下载">' + icon('download', 14) + '<b>0</b></label>' +
-              '<label class="xmd-ni-today-done" title="今日下载成功"><i class="dot dot-done"></i><b>0</b></label>' +
-              '<label class="xmd-ni-today-fail" title="今日下载失败"><i class="dot dot-fail"></i><b>0</b></label>';
+              '<label class="xmd-ni-fail" title="' + D.fail + '">' + icon('circle-alert', 14) + '<b>0</b></label>' +
+              '<label class="xmd-ni-queue" title="' + D.queue + '">' + icon('gauge', 14) + '<b>0</b></label>' +
+              '<label class="xmd-ni-active" title="' + D.active + '">' + icon('download', 14) + '<b>0</b></label>' +
+              '<label class="xmd-ni-today-done" title="' + D.todayDone + '"><i class="dot dot-done"></i><b>0</b></label>' +
+              '<label class="xmd-ni-today-fail" title="' + D.todayFail + '"><i class="dot dot-fail"></i><b>0</b></label>';
             document.body.appendChild(notifier);
             notifier.querySelector('.xmd-ni-fail').addEventListener('click', event => {
               event.stopPropagation();
@@ -3584,6 +3591,211 @@ const TMD = (function () {
         batch_done: '已完成 {queued} · 已跳過 {skipped} · 失敗 {failed}', batch_stopped_date: '已在早於 {date} 的帖子處停止', batch_stopped_skipped: '連續跳過 {count} 項後停止',
         dialog: {title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', skip_downloaded: '跳過已下載項', export_history: '匯出記錄', import_history: '匯入記錄', history_exported: '已匯出 {count} 條記錄', history_imported: '已匯入 {count} 條新記錄，並啟用跳過', history_import_failed: '無法匯入此記錄檔案', auto_download_on_like: '在所有推文頁面點讚時自動下載', download_interval: '下載間隔（秒）', bulk_stop_conditions: '批量下載停止條件', stop_before_date: '僅下載此日期及以後的貼文', consecutive_skip_limit: '連續已下載跳過達到（則）', show_sensitive: '自動顯示敏感的内容', pattern: '文件名規則'}
       }
+    },
+    // Panel, progress-stack and settings copy. Kept out of `language` above so
+    // the toast/menu strings and the interface copy can be edited separately;
+    // resolveLanguage() merges both at lookup time.
+    ui: {
+      en: {
+        dock: {fail: 'Total failures (click to reset)', queue: 'Queued', active: 'Downloading', todayDone: 'Downloaded today', todayFail: 'Failed today'},
+        panel: {
+          title: 'Download panel', open: 'Open download panel',
+          retryFailed: 'Retry failed items', clearDone: 'Clear completed', openSettings: 'Open settings',
+          clearConfirm: 'Clear completed and cancelled records? If a post loses all of its records it also leaves the download history, so a later batch can fetch it again. Batch resume progress is not affected.',
+          filters: {all: 'All', active: 'Active', failed: 'Failed', done: 'Done'},
+          sort: {recent: 'Newest', oldest: 'Oldest', state: 'Status'}, sortTitle: 'Sort order',
+          retryDay: 'Retry this day', today: 'Today', yesterday: 'Yesterday',
+          dateLabel: '{y}-{m}-{d}', itemCount: '{count} items', itemCountOne: '1 item',
+          groupTitle: '{done} / {total} completed; the bar judges the newest {recent} records ({meterDone}/{recent})',
+          state: {queued: 'Queued', running: 'Downloading', retrying: 'Retrying', done: 'Completed', failed: 'Failed', cancelled: 'Cancelled'},
+          empty: {
+            all: 'No downloads yet',
+            allNote: 'Files show up here once you click a download button on a timeline or a photo page.',
+            filtered: 'No {scope} items',
+            otherNote: 'This tab is empty for now; other tabs still hold records.',
+            noneNote: 'Nothing to show right now.', viewAll: 'View all'
+          },
+          failReason: 'Reason: ', openPost: 'Open original post',
+          inHistory: 'This post is in your download history (batches will skip it)',
+          fileSize: 'File size', retryFile: 'Retry this file',
+          noUrl: 'No download URL left, cannot retry', resume: 'Resume download',
+          cancel: 'Cancel', cancelTitle: 'Cancel this download', remove: 'Remove this record'
+        },
+        settings: {
+          title: 'Download settings', restore: 'Restore defaults',
+          restoreConfirm: 'Restore every setting to its default? They take effect after you click Done.',
+          restoreDone: 'Defaults restored. Click Done to apply.',
+          cancel: 'Cancel', done: 'Done', saveFailed: 'Could not save: ',
+          sections: {speed: 'Download & speed', naming: 'File naming', filters: 'Batch images', records: 'History', about: 'About'},
+          interval: 'File start interval (seconds)',
+          preferPng: 'Prefer PNG for images (falls back when the source has none)',
+          sampleUser: 'sample-user', sampleText: 'sample post', preview: 'Preview: ',
+          presets: {default: 'Default', simple: 'Simple', authorTime: 'Author + time', dateOnly: 'Date only'},
+          stopAtPrevious: 'Stop once a batch reaches the last downloaded position',
+          confirmRedownload: 'Re-fetch items that were already downloaded',
+          clearHistory: 'Clear download history',
+          historyCleared: 'Download history cleared; batch resume progress kept',
+          clearFailed: 'Could not clear: ',
+          about: {author: 'Author', version: 'Version', license: 'License', sites: 'Supported sites', openGithub: 'Open the author GitHub profile'}
+        },
+        progress: {
+          state: {queued: 'Queued', running: 'Downloading', retrying: 'Retrying', done: 'Completed', failed: 'Failed', cancelled: 'Paused'},
+          pause: 'Pause', resume: 'Resume', close: 'Close', failed: 'Failed', failPrefix: 'Failed: '
+        }
+      },
+      ja: {
+        dock: {fail: '累計の失敗（クリックでリセット）', queue: '待機中', active: 'ダウンロード中', todayDone: '今日の成功', todayFail: '今日の失敗'},
+        panel: {
+          title: 'ダウンロードパネル', open: 'ダウンロードパネルを開く',
+          retryFailed: '失敗した項目を再試行', clearDone: '完了分を消去', openSettings: '設定を開く',
+          clearConfirm: '完了・キャンセルした記録を消去しますか？投稿の記録がすべて消えるとダウンロード履歴からも外れ、次回の一括ダウンロードで再取得できます。一括の再開位置は変わりません。',
+          filters: {all: 'すべて', active: '進行中', failed: '失敗', done: '完了'},
+          sort: {recent: '新しい順', oldest: '古い順', state: '状態順'}, sortTitle: '並び順',
+          retryDay: 'この日を再試行', today: '今日', yesterday: '昨日',
+          dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 件', itemCountOne: '1 件',
+          groupTitle: '{done} / {total} 完了；バーは最新 {recent} 件で計算（{meterDone}/{recent}）',
+          state: {queued: '待機中', running: 'ダウンロード中', retrying: '再試行中', done: '完了', failed: '失敗', cancelled: 'キャンセル'},
+          empty: {
+            all: 'ダウンロード記録はまだありません',
+            allNote: 'タイムラインや写真ページでダウンロードボタンを押すと、ここに表示されます。',
+            filtered: '{scope}の項目はありません',
+            otherNote: 'このタブは今は空ですが、他のタブには記録があります。',
+            noneNote: '表示できる記録がありません。', viewAll: 'すべて表示'
+          },
+          failReason: '理由：', openPost: '元の投稿を開く',
+          inHistory: 'この投稿はダウンロード履歴にあります（一括ではスキップされます）',
+          fileSize: 'ファイルサイズ', retryFile: 'このファイルを再試行',
+          noUrl: 'ダウンロード URL がないため再試行できません', resume: 'ダウンロードを再開',
+          cancel: 'キャンセル', cancelTitle: 'このダウンロードをキャンセル', remove: 'この記録を削除'
+        },
+        settings: {
+          title: 'ダウンロード設定', restore: '初期値に戻す',
+          restoreConfirm: 'すべての設定を初期値に戻しますか？「完了」を押すと反映されます。',
+          restoreDone: '初期値に戻しました。「完了」で反映されます。',
+          cancel: 'キャンセル', done: '完了', saveFailed: '保存できませんでした：',
+          sections: {speed: 'ダウンロードと速度', naming: 'ファイル名', filters: '一括画像', records: 'ダウンロード履歴', about: 'このアプリについて'},
+          interval: 'ファイル開始間隔（秒）',
+          preferPng: '画像を PNG で保存する（元画像が対応しない場合は自動で切り替え）',
+          sampleUser: 'サンプルユーザー', sampleText: 'サンプル投稿', preview: '例：',
+          presets: {default: '既定', simple: 'シンプル', authorTime: '投稿者＋時刻', dateOnly: '日付のみ'},
+          stopAtPrevious: '前回のダウンロード位置に達したら停止',
+          confirmRedownload: 'ダウンロード済みの項目を再取得する',
+          clearHistory: 'ダウンロード履歴を消去',
+          historyCleared: 'ダウンロード履歴を消去しました。一括の再開位置は保持されます',
+          clearFailed: '消去できませんでした：',
+          about: {author: '作者', version: 'バージョン', license: 'ライセンス', sites: '対応サイト', openGithub: '作者の GitHub を開く'}
+        },
+        progress: {
+          state: {queued: '待機中', running: 'ダウンロード中', retrying: '再試行中', done: '完了', failed: '失敗', cancelled: '一時停止'},
+          pause: '一時停止', resume: '再開', close: '閉じる', failed: '失敗', failPrefix: '失敗：'
+        }
+      },
+      zh: {
+        dock: {fail: '累计失败（点击清零）', queue: '排队中', active: '正在下载', todayDone: '今日下载成功', todayFail: '今日下载失败'},
+        panel: {
+          title: '管理面板', open: '打开管理面板',
+          retryFailed: '重试失败项', clearDone: '清空已完成', openSettings: '打开设置',
+          clearConfirm: '清除面板中已完成和已取消的记录？若某帖的所有记录都被清除，它也会从下载历史中移除（下次批量可重新下载）；批量续抓进度不受影响。',
+          filters: {all: '全部', active: '进行中', failed: '失败', done: '已完成'},
+          sort: {recent: '最新优先', oldest: '最早优先', state: '按状态'}, sortTitle: '排序方式',
+          retryDay: '重试本日', today: '今天', yesterday: '昨天',
+          dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 项', itemCountOne: '1 项',
+          groupTitle: '{done} / {total} 已完成；彩色条按最近 {recent} 条计算（{meterDone}/{recent}）',
+          state: {queued: '排队中', running: '下载中', retrying: '重试中', done: '已完成', failed: '失败', cancelled: '已取消'},
+          empty: {
+            all: '还没有下载记录',
+            allNote: '在时间线或照片页点击下载按钮后，文件会出现在这里。',
+            filtered: '没有{scope}的项目',
+            otherNote: '这一项暂时是空的，其他分类里还有记录。',
+            noneNote: '暂时没有可显示的记录。', viewAll: '查看全部'
+          },
+          failReason: '失败原因：', openPost: '打开原帖',
+          inHistory: '此帖在下载历史中（批量下载会跳过）',
+          fileSize: '文件大小', retryFile: '重试此文件',
+          noUrl: '缺少下载地址，无法重试', resume: '继续下载',
+          cancel: '取消', cancelTitle: '取消此下载', remove: '删除此下载记录'
+        },
+        settings: {
+          title: '下载设置', restore: '恢复默认',
+          restoreConfirm: '恢复所有设置为默认值？点击「完成」后才会生效。',
+          restoreDone: '已恢复默认，点击「完成」后生效',
+          cancel: '取消', done: '完成', saveFailed: '保存失败：',
+          sections: {speed: '下载与速度', naming: '文件命名', filters: '批量图片', records: '下载记录', about: '关于'},
+          interval: '文件启动间隔（秒）',
+          preferPng: '图片优先保存为 PNG（源图不支持时自动回退）',
+          sampleUser: '示例用户', sampleText: '示例推文', preview: '示例：',
+          presets: {default: '默认', simple: '简洁', authorTime: '作者+时间', dateOnly: '仅日期'},
+          stopAtPrevious: '下载到上次下载位置即停止',
+          confirmRedownload: '已下载项是否重新拉取',
+          clearHistory: '清除下载记录',
+          historyCleared: '下载记录已清除；批量续抓进度保留',
+          clearFailed: '清除失败：',
+          about: {author: '作者', version: '版本', license: '许可', sites: '适配站点', openGithub: '打开作者的 GitHub 主页'}
+        },
+        progress: {
+          state: {queued: '排队中', running: '下载中', retrying: '重试中', done: '已完成', failed: '失败', cancelled: '已暂停'},
+          pause: '暂停', resume: '继续', close: '关闭', failed: '失败', failPrefix: '失败：'
+        }
+      },
+      'zh-Hant': {
+        dock: {fail: '累計失敗（點擊清零）', queue: '排隊中', active: '正在下載', todayDone: '今日下載成功', todayFail: '今日下載失敗'},
+        panel: {
+          title: '管理面板', open: '開啟管理面板',
+          retryFailed: '重試失敗項目', clearDone: '清空已完成', openSettings: '開啟設定',
+          clearConfirm: '清除面板中已完成與已取消的記錄？若某篇的所有記錄都被清除，它也會從下載歷史中移除（下次批次可重新下載）；批次續抓進度不受影響。',
+          filters: {all: '全部', active: '進行中', failed: '失敗', done: '已完成'},
+          sort: {recent: '最新優先', oldest: '最早優先', state: '依狀態'}, sortTitle: '排序方式',
+          retryDay: '重試本日', today: '今天', yesterday: '昨天',
+          dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 項', itemCountOne: '1 項',
+          groupTitle: '{done} / {total} 已完成；彩色條依最近 {recent} 筆計算（{meterDone}/{recent}）',
+          state: {queued: '排隊中', running: '下載中', retrying: '重試中', done: '已完成', failed: '失敗', cancelled: '已取消'},
+          empty: {
+            all: '還沒有下載記錄',
+            allNote: '在時間軸或相片頁點擊下載按鈕後，檔案會出現在這裡。',
+            filtered: '沒有{scope}的項目',
+            otherNote: '這一項暫時是空的，其他分類裡還有記錄。',
+            noneNote: '暫時沒有可顯示的記錄。', viewAll: '查看全部'
+          },
+          failReason: '失敗原因：', openPost: '開啟原貼文',
+          inHistory: '此篇在下載歷史中（批次下載會略過）',
+          fileSize: '檔案大小', retryFile: '重試此檔案',
+          noUrl: '缺少下載位址，無法重試', resume: '繼續下載',
+          cancel: '取消', cancelTitle: '取消此下載', remove: '刪除此下載記錄'
+        },
+        settings: {
+          title: '下載設定', restore: '恢復預設',
+          restoreConfirm: '將所有設定恢復為預設值？點擊「完成」後才會生效。',
+          restoreDone: '已恢復預設，點擊「完成」後生效',
+          cancel: '取消', done: '完成', saveFailed: '儲存失敗：',
+          sections: {speed: '下載與速度', naming: '檔案命名', filters: '批次圖片', records: '下載記錄', about: '關於'},
+          interval: '檔案啟動間隔（秒）',
+          preferPng: '圖片優先儲存為 PNG（來源圖不支援時自動退回）',
+          sampleUser: '範例使用者', sampleText: '範例貼文', preview: '範例：',
+          presets: {default: '預設', simple: '簡潔', authorTime: '作者＋時間', dateOnly: '僅日期'},
+          stopAtPrevious: '下載到上次下載位置即停止',
+          confirmRedownload: '已下載項目是否重新拉取',
+          clearHistory: '清除下載記錄',
+          historyCleared: '下載記錄已清除；批次續抓進度保留',
+          clearFailed: '清除失敗：',
+          about: {author: '作者', version: '版本', license: '授權', sites: '支援站點', openGithub: '開啟作者的 GitHub 頁面'}
+        },
+        progress: {
+          state: {queued: '排隊中', running: '下載中', retrying: '重試中', done: '已完成', failed: '失敗', cancelled: '已暫停'},
+          pause: '暫停', resume: '繼續', close: '關閉', failed: '失敗', failPrefix: '失敗：'
+        }
+      }
+    },
+    // Merged view of `language` and `ui` for the current page language. Unknown
+    // locales fall back to English rather than to a half-filled object.
+    resolveLanguage: function () {
+      const menuLocale = navigator.language || 'en';
+      const pageLocale = String(document.documentElement.lang || menuLocale).replace(/_/g, '-');
+      const candidates = [pageLocale];
+      // X tags Traditional Chinese as zh-TW/zh-HK/zh-Hant depending on build.
+      if (/^zh-(TW|HK|MO|Hant)/i.test(pageLocale)) candidates.push('zh-Hant');
+      candidates.push(pageLocale.split('-')[0], 'en');
+      const key = candidates.find(code => this.language[code] && this.ui[code]) || 'en';
+      return Object.assign({}, this.language[key], this.ui[key]);
     },
     css: `/* ============================================================
    X 媒体下载套件 · Visual system B
@@ -4098,7 +4310,7 @@ html.xmd-visual-simple .xmd-dock-panel {transition-duration:100ms;}
 .xmd-head-btn:hover {background:var(--xmd-surface-3);color:var(--xmd-ink);}
 .xmd-head-btn[data-action="clear"]:hover {color:var(--xmd-danger);}
 .xmd-dock-tools {display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--xmd-line-soft);flex:none;}
-.xmd-dock-filters {display:flex;gap:4px;flex:1;min-width:0;}
+.xmd-dock-filters {display:flex;flex-wrap:wrap;gap:4px;flex:1;min-width:0;}
 .xmd-dock-filters button {border:0;border-radius:var(--xmd-r-pill);background:transparent;color:var(--xmd-ink-2);font:inherit;font-size:12px;padding:5px 10px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:4px;}
 .xmd-dock-filters button:hover {background:var(--xmd-surface-3);}
 .xmd-dock-filters button .n {font-size:11px;font-variant-numeric:tabular-nums;color:var(--xmd-ink-3);}
@@ -4108,7 +4320,7 @@ html.xmd-visual-simple .xmd-dock-panel {transition-duration:100ms;}
 .xmd-dock-filters button.f-active.active {background:var(--xmd-accent-soft);color:var(--xmd-accent);}
 .xmd-dock-filters button.f-failed.active {background:var(--xmd-danger-soft);color:var(--xmd-danger);}
 .xmd-dock-filters button.f-done.active {background:var(--xmd-success-soft);color:var(--xmd-success);}
-.xmd-dock-sort {border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);background:var(--xmd-surface);color:var(--xmd-ink-2);font:inherit;font-size:12px;padding:4px 6px;}
+.xmd-dock-sort {flex:none;border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);background:var(--xmd-surface);color:var(--xmd-ink-2);font:inherit;font-size:12px;padding:4px 6px;}
 .xmd-dock-list {flex:1;min-height:80px;overflow:auto;padding:10px;background:var(--xmd-surface-2);}
 /* Empty state as a white card on the grey canvas, matching the group cards. */
 .xmd-dock-empty {background:var(--xmd-surface);border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);
@@ -4207,6 +4419,8 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
     // --- Progress stack: transient per-file bars above the dock (v3.7) ---
     const progressStack = (function () {
       const downloader = mediaDownloader.downloader;
+      // Progress copy for the current page language, resolved lazily.
+      const P = () => mediaDownloader.strings().progress;
       let host = null;
       const items = new Map(); // id -> {node, state, timer}
       // Notification visibility is separate from record lifetime: closing or
@@ -4221,7 +4435,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
       }
 
       function stateLabel(state) {
-        return {queued: '排队中', running: '下载中', retrying: '重试中', done: '已完成', failed: '失败', cancelled: '已暂停'}[state] || state;
+        return mediaDownloader.strings().progress.state[state] || state;
       }
 
       function makeBar(row) {
@@ -4238,8 +4452,8 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           '<div class="xp-foot">' +
             '<div class="xp-bar"><div class="xp-fill"></div></div>' +
             '<div class="xp-actions">' +
-              '<button type="button" class="xp-toggle" aria-label="暂停" title="暂停"></button>' +
-              '<button type="button" class="xp-close" aria-label="关闭" title="关闭">' + icon('x', 13) + '</button>' +
+              '<button type="button" class="xp-toggle" aria-label="' + P().pause + '" title="' + P().pause + '"></button>' +
+              '<button type="button" class="xp-close" aria-label="' + P().close + '" title="' + P().close + '">' + icon('x', 13) + '</button>' +
             '</div>' +
           '</div>';
         node.querySelector('.xp-name').textContent = (row.total > 1 ? '#' + row.index + ' ' : '') + row.name;
@@ -4247,8 +4461,8 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const updateActions = state => {
           const canPause = ['queued', 'running', 'retrying'].includes(state);
           toggle.innerHTML = icon(canPause ? 'pause' : 'play', 13);
-          toggle.setAttribute('aria-label', canPause ? '暂停' : '继续');
-          toggle.title = canPause ? '暂停' : '继续';
+          toggle.setAttribute('aria-label', canPause ? P().pause : P().resume);
+          toggle.title = canPause ? P().pause : P().resume;
           toggle.disabled = state === 'done';
         };
         const isPhoto = String(row.id).startsWith('photo-');
@@ -4325,7 +4539,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
                 }, 600);
               }, 900);
             } else if (row.state === 'failed') {
-              pctNode.textContent = row.error ? '失败：' + row.error : '失败';
+              pctNode.textContent = row.error ? P().failPrefix + row.error : P().failed;
             }
           }
           // Running photo batches show live n/total progress.
@@ -4377,10 +4591,9 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
       const DEFAULT_W = 390, DEFAULT_H = 560, MIN_W = 300, MIN_H = 220;
       let layout = null; // {x, y, w, h} in px, x/y measured from left/bottom
 
-      const stateText = {
-        queued: '排队中', running: '下载中', retrying: '重试中',
-        done: '已完成', failed: '失败', cancelled: '已取消'
-      };
+      // Panel copy for the current page language. Resolved lazily because build()
+      // can run before mediaDownloader.init() has picked a language.
+      const S = () => mediaDownloader.strings().panel;
       const make = (tag, cls, html) => {
         const node = document.createElement(tag);
         if (cls) node.className = cls;
@@ -4487,15 +4700,15 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           dock = document.querySelector('.tmd-notifier');
         }
         if (!dock) return false;
-        dock.title = '打开管理面板';
+        dock.title = S().open;
         dock.style.cursor = 'pointer';
         dock.setAttribute('role', 'button');
-        dock.setAttribute('aria-label', '打开管理面板');
+        dock.setAttribute('aria-label', S().open);
         dock.tabIndex = 0;
 
         panel = make('div', 'xmd-dock-panel');
         panel.setAttribute('role', 'dialog');
-        panel.setAttribute('aria-label', '管理面板');
+        panel.setAttribute('aria-label', S().title);
         // Top layer: without this, any transform/filter on an ancestor of <body>
         // (X applies both) turns position:fixed into "fixed to that ancestor",
         // so the panel drifts along with page scroll. A popover escapes every
@@ -4555,14 +4768,14 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const title = make('h3', 'xmd-dock-title');
         title.innerHTML =
           '<span class="xmd-brand-slot" aria-hidden="true">' + BRAND_X + '</span>' +
-          '<span class="xmd-brand-name">管理面板</span>';
+          '<span class="xmd-brand-name">' + S().title + '</span>';
 
         // Action buttons live in the title bar now (the old footer is gone).
         const actions = make('div', 'xmd-dock-actions');
         const retry = make('button', 'xmd-head-btn', label('rotate-ccw', 17));
         retry.type = 'button';
         retry.dataset.action = 'retry';
-        retry.title = '重试失败项';
+        retry.title = S().retryFailed;
         retry.addEventListener('click', () => {
           downloader.retryFailed();
           photoTasks.retryFailed();
@@ -4571,9 +4784,9 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const clear = make('button', 'xmd-head-btn', label('trash-2', 17));
         clear.type = 'button';
         clear.dataset.action = 'clear';
-        clear.title = '清空已完成';
+        clear.title = S().clearDone;
         clear.addEventListener('click', () => {
-          if (!confirm('清除面板中已完成和已取消的记录？若某帖的所有记录都被清除，它也会从下载历史中移除（下次批量可重新下载）；批量续抓进度不受影响。')) return;
+          if (!confirm(S().clearConfirm)) return;
           // Capture affected post ids before clearing, then drop history markers
           // for posts that no longer have any panel record.
           const affected = new Set(downloader.snapshot()
@@ -4591,7 +4804,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const settings = make('button', 'xmd-head-btn', label('settings', 17));
         settings.type = 'button';
         settings.dataset.action = 'settings';
-        settings.title = '打开设置';
+        settings.title = S().openSettings;
         // Keep the download panel open behind the settings dialog.
         settings.addEventListener('click', () => mediaDownloader.settings());
         actions.append(retry, clear, settings);
@@ -4605,7 +4818,8 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const bar = make('div', 'xmd-dock-tools');
         const filters = make('div', 'xmd-dock-filters');
         filterButtons = [];
-        [['all', '全部'], ['active', '进行中'], ['failed', '失败'], ['done', '已完成']].forEach(([key, text]) => {
+        [['all', S().filters.all], ['active', S().filters.active],
+          ['failed', S().filters.failed], ['done', S().filters.done]].forEach(([key, text]) => {
           const button = make('button', filter === key ? 'active' : '', text + '<span class="n">0</span>');
           button.type = 'button';
           button.dataset.filter = key;
@@ -4619,9 +4833,11 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           filterButtons.push(button);
         });
         const select = make('select', 'xmd-dock-sort',
-          '<option value="recent">最新优先</option><option value="oldest">最早优先</option><option value="state">按状态</option>');
+          '<option value="recent">' + S().sort.recent + '</option>' +
+          '<option value="oldest">' + S().sort.oldest + '</option>' +
+          '<option value="state">' + S().sort.state + '</option>');
         select.value = sortKey;
-        select.title = '排序方式';
+        select.title = S().sortTitle;
         select.addEventListener('change', () => { sortKey = select.value; render(); });
         bar.append(filters, select);
         panel.appendChild(bar);
@@ -4697,7 +4913,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         if (!rows.length) {
           // Empty state is the one screen every user is guaranteed to meet, so it
           // gets a real card, a reason, and the next step — not one grey line.
-          const scope = {active: '进行中', failed: '失败', done: '已完成'}[filter] || '';
+          const scope = {active: S().filters.active, failed: S().filters.failed, done: S().filters.done}[filter] || '';
           // Is there anything at all under "all"? Used to offer a way back.
           const savedFilter = filter;
           filter = 'all';
@@ -4706,12 +4922,14 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           const empty = make('div', 'xmd-dock-empty');
           empty.innerHTML =
             '<span class="e-ico">' + label(filter === 'failed' ? 'circle-check' : 'clipboard-list', 22) + '</span>' +
-            '<div class="e-title">' + (filter === 'all' ? '还没有下载记录' : '没有' + scope + '的项目') + '</div>' +
+            '<div class="e-title">' + (filter === 'all'
+              ? S().empty.all
+              : S().empty.filtered.replace('{scope}', scope)) + '</div>' +
             '<div class="e-note">' + (filter === 'all'
-              ? '在时间线或照片页点击下载按钮后，文件会出现在这里。'
-              : other ? '这一项暂时是空的，其他分类里还有记录。' : '暂时没有可显示的记录。') + '</div>';
+              ? S().empty.allNote
+              : other ? S().empty.otherNote : S().empty.noneNote) + '</div>';
           if (other) {
-            const back = make('button', 'e-action', '查看全部');
+            const back = make('button', 'e-action', S().empty.viewAll);
             back.type = 'button';
             back.addEventListener('click', () => {
               filter = 'all';
@@ -4731,10 +4949,10 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const dayLabel = key => {
           const today = dayOf(Date.now());
           const yesterday = dayOf(Date.now() - 86400000);
-          if (key === today) return '今天';
-          if (key === yesterday) return '昨天';
+          if (key === today) return S().today;
+          if (key === yesterday) return S().yesterday;
           const [y, m, d] = key.split('-');
-          return y + '年' + Number(m) + '月' + Number(d) + '日';
+          return S().dateLabel.replace('{y}', y).replace('{m}', Number(m)).replace('{d}', Number(d));
         };
         const groups = new Map();
         rows.forEach(row => {
@@ -4749,7 +4967,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           const headRow = make('div', 'xmd-dock-group-head');
           const chevron = make('span', null, label('chevron-right', 14));
           chevron.firstChild.classList.add('chev');
-          const who = make('span', 'who', dayLabel(key) + ' · ' + items.length + ' 项');
+          const who = make('span', 'who', dayLabel(key) + ' · ' + (items.length === 1 ? S().itemCountOne : S().itemCount.replace('{count}', items.length)));
           const frac = make('span', 'frac');
           // The number reports the whole group; the coloured band only judges
           // the 20 newest records so a long day's old failures cannot dominate it.
@@ -4760,15 +4978,16 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           const pct = recent.length ? Math.round(meterDone / recent.length * 100) : 0;
           frac.innerHTML = '<span class="num">' + doneCount + '/' + items.length + '</span>' +
             '<span class="meter"><i style="width:' + pct + '%"></i></span>';
-          frac.title = doneCount + ' / ' + items.length + ' 已完成；彩色条按最近 ' + recent.length +
-            ' 条计算（' + meterDone + '/' + recent.length + '）';
+          frac.title = S().groupTitle
+            .replace('{done}', doneCount).replace('{total}', items.length)
+            .replace('{recent}', recent.length).replace('{meterDone}', meterDone);
           if (doneCount === items.length) frac.classList.add('all-done');
           // Right cluster keeps the retry action and the count/meter together,
           // with the retry sitting immediately to the left of the count.
           const right = make('span', 'xmd-group-right');
           headRow.append(chevron, who, right);
           if (hasProblem) {
-            const retryGroup = make('button', 'gaction', '重试本日');
+            const retryGroup = make('button', 'gaction', S().retryDay);
             retryGroup.type = 'button';
             retryGroup.addEventListener('click', event => {
               event.stopPropagation();
@@ -4849,13 +5068,13 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         const nameWrap = make('span', 'fname-wrap');
         const nameText = (item.total > 1 ? '#' + item.index + ' ' : '') + item.name;
         const name = make('span', 'fname', nameText.replace(/&/g, '&amp;').replace(/</g, '&lt;'));
-        name.title = item.name + (item.error ? '\n失败原因：' + item.error : '');
+        name.title = item.name + (item.error ? '\n' + S().failReason + item.error : '');
         nameWrap.appendChild(name);
         if (item.tweetUrl) {
           const jump = make('button', 'fname-jump', label('arrow-up-right', 9));
           jump.type = 'button';
-          jump.title = '打开原帖';
-          jump.setAttribute('aria-label', '打开原帖');
+          jump.title = S().openPost;
+          jump.setAttribute('aria-label', S().openPost);
           jump.addEventListener('click', event => {
             event.stopPropagation();
             window.open(item.tweetUrl, '_blank', 'noopener');
@@ -4864,14 +5083,14 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         }
         if (!isPhoto && item.postId && mediaDownloader.history.has(item.postId)) {
           nameWrap.classList.add('in-history');
-          nameWrap.title = (nameWrap.title ? nameWrap.title + '\n' : '') + '此帖在下载历史中（批量下载会跳过）';
+          nameWrap.title = (nameWrap.title ? nameWrap.title + '\n' : '') + S().inHistory;
         }
 
         // 3) State — only shown when it carries news. A completed file needs no
         // badge: its size already proves it, and 97 green pills would drown the
         // two rows that actually failed. Quiet state = the default.
         const showBadge = item.state !== 'done';
-        const state = make('span', 'fstate st-' + item.state, stateText[item.state] || item.state);
+        const state = make('span', 'fstate st-' + item.state, S().state[item.state] || item.state);
         if (!showBadge) state.hidden = true;
 
         // 4) Size or the state-appropriate action (resume / cancel).
@@ -4879,7 +5098,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         let retryIcon = null;
         if (item.state === 'done') {
           const sizeNode = make('span', 'xmd-row-size', formatBytes(item.size));
-          sizeNode.title = '文件大小';
+          sizeNode.title = S().fileSize;
           tail.appendChild(sizeNode);
           if (!item.size && item.url) {
             mediaDownloader.records.probeSize(item.url, bytes => {
@@ -4892,25 +5111,25 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           // Retry lives beside the state badge, not as a second line of text.
           retryIcon = make('button', 'xact xact-retry', label('rotate-ccw', 11));
           retryIcon.type = 'button';
-          retryIcon.title = '重试此文件';
-          retryIcon.setAttribute('aria-label', '重试此文件');
+          retryIcon.title = S().retryFile;
+          retryIcon.setAttribute('aria-label', S().retryFile);
           if (String(item.id).startsWith('p:') && !item.url) {
             retryIcon.disabled = true;
-            retryIcon.title = '缺少下载地址，无法重试';
+            retryIcon.title = S().noUrl;
           }
           retryIcon.addEventListener('click', () => retryRecord(item));
         } else if (item.state === 'cancelled') {
           // Manually paused: a play triangle resumes it.
           const resume = make('button', 'xact xact-resume', label('play', 12));
           resume.type = 'button';
-          resume.title = '继续下载';
-          resume.setAttribute('aria-label', '继续下载');
+          resume.title = S().resume;
+          resume.setAttribute('aria-label', S().resume);
           resume.addEventListener('click', () => retryRecord(item));
           tail.appendChild(resume);
         } else {
-          const cancel = make('button', 'xact xact-cancel', '取消');
+          const cancel = make('button', 'xact xact-cancel', S().cancel);
           cancel.type = 'button';
-          cancel.title = '取消此下载';
+          cancel.title = S().cancelTitle;
           cancel.addEventListener('click', () => {
             if (isPhoto) photoTasks.pause(item.id);
             else downloader.cancelFile(item.id);
@@ -4922,8 +5141,8 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         // 5) Delete the record for real (the notification's ✕ only hides a bar).
         const remove = make('button', 'xmd-row-remove', label('trash-2', 13));
         remove.type = 'button';
-        remove.title = '删除此下载记录';
-        remove.setAttribute('aria-label', '删除此下载记录');
+        remove.title = S().remove;
+        remove.setAttribute('aria-label', S().remove);
         remove.addEventListener('click', () => {
           const id = String(item.id);
           if (id.startsWith('p:')) {
@@ -5004,7 +5223,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           let attempts = 0;
           const ensure = () => { if (!build() && ++attempts < 5) setTimeout(ensure, 200); };
           ensure();
-          GM_registerMenuCommand('打开管理面板', () => { if (!panel) build(); openPanel(); });
+          GM_registerMenuCommand(mediaDownloader.strings().panel.open, () => { if (!panel) build(); openPanel(); });
         },
         open: openPanel, close: closePanel, toggle: toggle
       };

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.1-0a66c2?style=flat-square" alt="Version 1.0.1">
+  <img src="https://img.shields.io/badge/version-1.1.0-0a66c2?style=flat-square" alt="Version 1.1.0">
   <img src="https://img.shields.io/badge/license-MIT-0a66c2?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20Violentmonkey-0a66c2?style=flat-square" alt="Userscript managers">
   <img src="https://img.shields.io/badge/sites-x.com%20%7C%20twitter.com-0a66c2?style=flat-square" alt="Supported sites">
@@ -36,7 +36,6 @@
 
 A media downloader that runs entirely in your browser. There is no server behind it: the script reads the real image and video URLs off the page and hands them to the browser, and every setting and download record stays on your own machine.
 
-> The in-app interface is currently Chinese. UI labels below are quoted as they appear, with an English gloss in parentheses.
 
 ## Features
 
@@ -58,15 +57,16 @@ A media downloader that runs entirely in your browser. There is no server behind
 **Settings and history**
 
 - **Five sections.** Download & speed, file naming, batch images, history, about.
-- **Applied on Done.** Every change lands in a draft first and is written only when you click **完成** (Done); **取消** (Cancel) or Escape throws it away.
+- **Applied on Done.** Every change lands in a draft first and is written only when you click **Done**; **Cancel** or Escape throws it away.
 - **Filename template.** Combine `{user-name}` `{user-id}` `{status-id}` `{date-time}` `{full-text}` `{file-type}` `{file-name}` `{file-ext}` freely, with a live preview underneath.
 - **Download history.** Posts that were fully downloaded are remembered locally and skipped in later batches; export and import as JSON to move it between browsers.
 - **Follows the theme.** Reads X's current light or dark theme and switches both palettes on its own.
+- **Three languages.** Switches between Chinese, English and Japanese to match X's interface language.
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="screenshots/panel-dark.png">
-    <img src="screenshots/panel-light.png" width="520" alt="Task panel: downloads grouped by day, per-file retry buttons and completion meters">
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/en-panel-dark.png">
+    <img src="screenshots/en-panel-light.png" width="520" alt="Task panel: downloads grouped by day, per-file retry buttons and completion meters">
   </picture><br>
   <sub>Task panel · grouped by day, per-file retry, completion meter</sub>
 </p>
@@ -105,15 +105,15 @@ A media downloader that runs entirely in your browser. There is no server behind
 
 ### Save on like
 
-Like a post on any page and its media joins the queue. To turn this off, open **设置 → 下载与速度** (Settings → Download & speed) and clear "在所有推文页面点赞时自动下载" (automatically download when liking posts).
+Like a post on any page and its media joins the queue. To turn this off, open **Settings → Download & speed** and clear "Automatically download when liking posts on any page".
 
 ### Batch a Likes list
 
-Open your own Likes list and start the batch from the panel. The script pages through the cursor until the list is done; closing the tab is fine — next time it resumes from the breakpoint. To take only a recent slice, limit it under **设置 → 批量图片** (Settings → Batch images) with "只下载该日期及之后" (only posts on or after a date) or "连续跳过 N 条后停止" (stop after N consecutive skips).
+Open your own Likes list and start the batch from the panel. The script pages through the cursor until the list is done; closing the tab is fine — next time it resumes from the breakpoint. To take only a recent slice, limit it under **Settings → Batch images** with "Only download posts on or after" or "Stop after N consecutive skips".
 
 ### Batch original photos on a profile
 
-Open any profile's Photos tab and switch to batch mode at the bottom-right: marquee or tick images and click **下载选中** (Download selected), or run **全部照片** (All photos) over the whole page. The whole run can be paused, resumed or cancelled.
+Open any profile's Photos tab and switch to batch mode at the bottom-right: marquee or tick images and click **Download selected**, or run **All photos** over the whole page. The whole run can be paused, resumed or cancelled.
 
 <p align="center">
   <img src="screenshots/real-usage.jpg" width="860" alt="Batch mode on a photo page: progress stack on the left, selection badges on images, batch toolbar at the bottom-right">
@@ -123,22 +123,22 @@ Open any profile's Photos tab and switch to batch mode at the bottom-right: marq
 
 ## Settings
 
-Nothing applies immediately: **完成** (Done) writes and closes, **取消** (Cancel) or Escape discards every change.
+Nothing applies immediately: **Done** writes and closes, **Cancel** or Escape discards every change.
 
 | Section | What it controls |
 | --- | --- |
-| **下载与速度** (Download & speed) | File start interval (1–3600 s, default 3), prefer PNG, auto-download on like, show sensitive content |
-| **文件命名** (File naming) | Template field with a live preview; 4 presets (Default / Simple / Author+time / Date only) and 8 insertable tags |
-| **批量图片** (Batch images) | Stop at the last downloaded position, only posts on or after a date, stop after N consecutive skips |
-| **下载记录** (History) | Remember history, re-fetch already-downloaded items, export / import JSON, clear |
-| **关于** (About) | Version, author, license, supported sites |
+| **Download & speed** | File start interval (1–3600 s, default 3), prefer PNG, auto-download on like, show sensitive content |
+| **File naming** | Template field with a live preview; 4 presets (Default / Simple / Author+time / Date only) and 8 insertable tags |
+| **Batch images** | Stop at the last downloaded position, only posts on or after a date, stop after N consecutive skips |
+| **History** | Remember history, re-fetch already-downloaded items, export / import JSON, clear |
+| **About** | Version, author, license, supported sites |
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="screenshots/settings-dark.png">
-    <img src="screenshots/settings-light.png" width="820" alt="Download settings: five section tabs on the left, the active section's options on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/en-settings-dark.png">
+    <img src="screenshots/en-settings-light.png" width="820" alt="Download settings: five section tabs on the left, the active section's options on the right">
   </picture><br>
-  <sub>Settings · section tabs on the left, 恢复默认 / 取消 / 完成 at the top</sub>
+  <sub>Settings · section tabs on the left, Restore defaults / Cancel / Done at the top</sub>
 </p>
 
 ## FAQ
@@ -161,7 +161,7 @@ Green means **the post is already in your download history** — every medium in
 
 Per-photo records from the photo page do not take part in this marker, so photo pages never show green names.
 
-To clear it: Settings → 下载记录 → 清除 (History → Clear), or delete the post's last record in the panel.
+To clear it: Settings → History → Clear, or delete the post's last record in the panel.
 
 </details>
 
@@ -177,7 +177,7 @@ Yes. The script collects every mp4 variant from the post's `video_info` and pick
 
 In local browser storage (the userscript manager's area), capped at 800 entries, and never uploaded anywhere.
 
-It does not travel between browsers, devices or manager reinstalls. To move it, use **设置 → 下载记录 → 导出记录** (History → Export records) to save a JSON file and import it on the other side.
+It does not travel between browsers, devices or manager reinstalls. To move it, use **Settings → History → Export records** to save a JSON file and import it on the other side.
 
 </details>
 
@@ -217,7 +217,7 @@ Front-end changes on X can break where the buttons are anchored. Make sure the s
 | Browsers | Chrome / Edge / Firefox / Safari (with a userscript manager) |
 | Managers | Tampermonkey, Violentmonkey |
 | Sites | `x.com`, `twitter.com` and their subdomains |
-| UI language | Chinese; the batch toolbar and download toasts follow X's interface language |
+| UI language | Chinese / English / Japanese (follows X's interface language) |
 
 ## Feedback
 

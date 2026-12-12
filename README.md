@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.1-0a66c2?style=flat-square" alt="Version 1.0.1">
+  <img src="https://img.shields.io/badge/version-1.1.0-0a66c2?style=flat-square" alt="Version 1.1.0">
   <img src="https://img.shields.io/badge/license-MIT-0a66c2?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/%E7%AE%A1%E7%90%86%E5%99%A8-Tampermonkey%20%7C%20Violentmonkey-0a66c2?style=flat-square" alt="用户脚本管理器">
   <img src="https://img.shields.io/badge/%E7%AB%99%E7%82%B9-x.com%20%7C%20twitter.com-0a66c2?style=flat-square" alt="适配站点">
@@ -60,6 +60,7 @@
 - **文件名模板.** `{user-name}` `{user-id}` `{status-id}` `{date-time}` `{full-text}` `{file-type}` `{file-name}` `{file-ext}` 自由组合，下方实时预览。
 - **下载记录.** 成功下载过的帖子记在本地，批量时自动跳过；支持导出 / 导入 JSON 做迁移。
 - **跟随明暗主题.** 读取 X 当前主题，深浅两套配色自动切换，无需手动设置。
+- **三语界面.** 跟随 X 的界面语言在中文 / English / 日本語 之间自动切换。
 
 <p align="center">
   <picture>
@@ -215,7 +216,7 @@ X 的前端结构变动可能导致按钮定位失效。请先确认脚本是最
 | 浏览器 | Chrome / Edge / Firefox / Safari（需支持用户脚本管理器） |
 | 管理器 | Tampermonkey、Violentmonkey |
 | 站点 | `x.com`、`twitter.com` 及其子域 |
-| 界面语言 | 中文；批量工具栏与下载提示会跟随 X 的界面语言 |
+| 界面语言 | 中文 / English / 日本語（跟随 X 的界面语言） |
 
 ## 反馈
 
