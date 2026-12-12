@@ -13,6 +13,10 @@
 
 ## 预览
 
+### 实机展示：照片页批量下载
+
+![实机展示：照片页批量下载](screenshots/real-usage.jpg)
+
 ### 下载管理面板
 
 ![下载管理面板](screenshots/panel.png)
