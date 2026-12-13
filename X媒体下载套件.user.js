@@ -4336,7 +4336,7 @@ const TMD = (function () {
           restoreDone: 'Defaults restored. Click Done to apply.',
           cancel: 'Cancel', done: 'Done', saveFailed: 'Could not save: ',
           sections: {speed: 'Download & speed', naming: 'File naming', filters: 'Batch images', records: 'History', diagnostics: 'Diagnostics', about: 'About'},
-          diagnostics: {note: 'Download a large file first, then reopen this page. It shows what the download callbacks actually received — no DevTools needed.',
+          diagnostics: {
             eventCount: 'Events captured', progressCount: 'Progress events', byteFields: 'Events with byte fields',
             wallSpeed: 'True speed (wall clock)', wallBytes: 'Transferred / elapsed',
             logOverall: 'Log speed (unreliable)', logRecent: 'Log speed 1.5s (unreliable)', logWindow: 'Log window (bytes / time)',
@@ -4397,7 +4397,7 @@ const TMD = (function () {
           restoreDone: '初期値に戻しました。「完了」で反映されます。',
           cancel: 'キャンセル', done: '完了', saveFailed: '保存できませんでした：',
           sections: {speed: 'ダウンロードと速度', naming: 'ファイル名', filters: '一括画像', records: 'ダウンロード履歴', diagnostics: '診断ログ', about: 'このアプリについて'},
-          diagnostics: {note: 'まず大きなファイルをダウンロードし、このページを開き直してください。ダウンロードのコールバックが実際に受け取った内容を表示します。開発者ツールは不要です。',
+          diagnostics: {
             eventCount: '記録したイベント', progressCount: '進捗イベント', byteFields: 'バイト情報のあるイベント',
             wallSpeed: '実測速度（実時間）', wallBytes: '転送量／経過時間',
             logOverall: 'ログ速度（参考外）', logRecent: 'ログ速度1.5秒（参考外）', logWindow: 'ログ区間（バイト／時間）',
@@ -4458,7 +4458,7 @@ const TMD = (function () {
           restoreDone: '已恢复默认，点击「完成」后生效',
           cancel: '取消', done: '完成', saveFailed: '保存失败：',
           sections: {speed: '下载与速度', naming: '文件命名', filters: '批量图片', records: '下载记录', diagnostics: '日志诊断', about: '关于'},
-          diagnostics: {note: '请先下载一个大文件，再重新打开本页。这里会显示下载回调实际收到的内容，无需打开开发者工具。',
+          diagnostics: {
             eventCount: '已记录事件', progressCount: '进度事件', byteFields: '含字节信息的事件',
             wallSpeed: '真实速度（墙钟时间）', wallBytes: '已传字节 / 耗时',
             logOverall: '日志测速（不可靠）', logRecent: '日志测速·近1.5秒（不可靠）', logWindow: '日志区间（字节 / 时间）',
@@ -4519,7 +4519,7 @@ const TMD = (function () {
           restoreDone: '已恢復預設，點擊「完成」後生效',
           cancel: '取消', done: '完成', saveFailed: '儲存失敗：',
           sections: {speed: '下載與速度', naming: '檔案命名', filters: '批次圖片', records: '下載記錄', diagnostics: '日誌診斷', about: '關於'},
-          diagnostics: {note: '請先下載一个大檔案，再重新開啟本頁。這裡會顯示下載回呼實際收到的內容，無需開啟開發者工具。',
+          diagnostics: {
             eventCount: '已記錄事件', progressCount: '進度事件', byteFields: '含位元組資訊的事件',
             wallSpeed: '真實速度（牆鐘時間）', wallBytes: '已傳位元組／耗時',
             logOverall: '日誌測速（不可靠）', logRecent: '日誌測速·近1.5秒（不可靠）', logWindow: '日誌區間（位元組／時間）',
