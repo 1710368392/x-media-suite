@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.1.0-0a66c2?style=flat-square" alt="Version 1.1.0">
+  <img src="https://img.shields.io/badge/version-1.2.0-0a66c2?style=flat-square" alt="Version 1.2.0">
   <img src="https://img.shields.io/badge/license-MIT-0a66c2?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/manager-Tampermonkey%20%7C%20Violentmonkey-0a66c2?style=flat-square" alt="Userscript managers">
   <img src="https://img.shields.io/badge/sites-x.com%20%7C%20twitter.com-0a66c2?style=flat-square" alt="Supported sites">
@@ -31,7 +31,8 @@
   <a href="#usage">Usage</a> ·
   <a href="#settings">Settings</a> ·
   <a href="#faq">FAQ</a> ·
-  <a href="#privacy">Privacy</a>
+  <a href="#privacy">Privacy</a> ·
+  <a href="#changelog">Changelog</a>
 </p>
 
 A media downloader that runs entirely in your browser. There is no server behind it: the script reads the real image and video URLs off the page and hands them to the browser, and every setting and download record stays on your own machine.
@@ -50,9 +51,12 @@ A media downloader that runs entirely in your browser. There is no server behind
 **Batch and management**
 
 - **Marquee selection.** Enter batch mode from the bottom-right, marquee or tick any images, then download them at once. The toolbar shows live progress and supports pause, resume and cancel.
-- **Task panel.** The bottom-left entry opens a draggable, resizable panel that lists every file, grouped by day.
-- **Three levels of retry.** Retry a single file, a whole post, or a whole day. Failures stay in the panel instead of disappearing quietly.
-- **Live progress.** One bar per running file; it turns green and fades when done, or stays red when it fails.
+- **Task panel.** The bottom-left entry opens a draggable, resizable panel that lists every file, grouped by day. Only today starts expanded, past days stay collapsed, and a day with more than 300 rows offers a **Load more** button.
+- **Three levels of retry.** Retry a single file, a whole post, or a whole day. Failures stay in the panel instead of disappearing quietly, and a failed photo is retried through the original-image pipeline (with format fallback) even after you leave the page.
+- **Live progress.** One bar per running file with a real percentage and rate; it turns green and fades when done, or stays red when it fails.
+- **Concurrent photos.** Photo batches download in parallel (4 by default, adjustable 1-10 in settings), so a whole profile page can be captured in one pass.
+- **Cross-tab sync.** With several X tabs open, a download finished in one tab shows up in the others, and the same file is never fetched twice.
+- **No record cap.** Download history is stored in per-day buckets instead of a single 800-row list, and older days load on demand.
 
 **Settings and history**
 
@@ -127,9 +131,9 @@ Nothing applies immediately: **Done** writes and closes, **Cancel** or Escape di
 
 | Section | What it controls |
 | --- | --- |
-| **Download & speed** | File start interval (1–3600 s, default 3), prefer PNG, auto-download on like, show sensitive content |
+| **Download & speed** | Start interval (1–3600 s, default 3), prefer PNG, auto-download on like (7 per-page switches below it; they grey out when the master switch is off), show sensitive content |
 | **File naming** | Template field with a live preview; 4 presets (Default / Simple / Author+time / Date only) and 8 insertable tags |
-| **Batch images** | Stop at the last downloaded position, only posts on or after a date, stop after N consecutive skips |
+| **Batch images** | Photo batch concurrency (1–10, default 4), stop at the last downloaded position, only posts on or after a date, stop after N consecutive skips |
 | **History** | Remember history, re-fetch already-downloaded items, export / import JSON, clear |
 | **About** | Version, author, license, supported sites |
 
@@ -218,6 +222,19 @@ Front-end changes on X can break where the buttons are anchored. Make sure the s
 | Managers | Tampermonkey, Violentmonkey |
 | Sites | `x.com`, `twitter.com` and their subdomains |
 | UI language | Chinese / English / Japanese (follows X's interface language) |
+
+## Changelog
+
+**1.2.0**
+
+- Live progress and rate for videos and post images, so downloads are no longer a blind wait.
+- Concurrent photo batches: new **concurrency** setting (1-10, default 4) that makes whole-profile captures much faster.
+- Auto-download on like: fixed pages where liking did not trigger; added 7 per-page switches; on a photo page it saves the current original image, while liking a reply saves that reply's own media.
+- No record cap: history is stored per day and paged by date, with only today expanded by default.
+- Retry fixed for photos: a failed image can be retried after leaving the page, through the original-image pipeline with format fallback.
+- Cross-tab sync: tabs share results and the same file is never fetched twice.
+- Panel performance: dragging stays smooth with a lot of records expanded.
+- New diagnostics page: see the real download speed and event details without opening DevTools.
 
 ## Feedback
 

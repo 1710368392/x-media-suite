@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X 媒体下载套件
 // @namespace    x-media-suite
-// @version      1.1.0
+// @version      1.2.0
 // @description  X Media Suite v1.0: save post photos and videos in one click, auto-download on like, cursor-based Likes batch with resume, original-photo downloads from the viewer and profile grid, a draggable download panel grouped by day with per-file and per-day retries, and five settings sections that apply only after clicking Done. Theme-aware; all records stay local.
 // @description:zh-CN  X 媒体下载套件 v1.0：一键保存推文图片与视频，支持点赞自动下载、喜欢列表游标批量与断点续抓；照片页原图下载（单图角标、查看器、勾选批量、整页自动全下）支持暂停与继续；左下角可拖拽缩放的下载面板按日分组管理任务，支持单文件/整帖/按日重试、取消、删除与下载历史同步；设置分下载与速度、文件命名、批量图片、下载记录、关于五区，改动点击「完成」才生效、「取消」即丢弃；自动跟随 X 明暗主题，所有记录仅保存在本机浏览器。
 // @author       糖心月
@@ -18,6 +18,7 @@
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_download
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -35,7 +36,7 @@
     'use strict';
 
     // Single source of truth for the version, used by the header and runtime messages.
-    const SCRIPT_VERSION = '1.1.0';
+    const SCRIPT_VERSION = '1.2.0';
 
     // === Visual kit: Lucide 1.89.0 icons (MIT), inlined for offline/CSP safety ===
     const ICONS = {
@@ -669,7 +670,18 @@
       const tasks = new Map();
       const listeners = new Set();
       let uid = 0;
-      const emit = () => listeners.forEach(fn => { try { fn(); } catch (_) {} });
+      // Coalesce parallel completions into one notification. Without this, a
+      // concurrent batch emits once per file start AND finish, and each emit
+      // rebuilds the whole record panel — the same main-thread stall that
+      // throttled video downloads.
+      let emitTimer = null;
+      const emit = () => {
+        if (emitTimer) return;
+        emitTimer = setTimeout(() => {
+          emitTimer = null;
+          listeners.forEach(fn => { try { fn(); } catch (_) {} });
+        }, 100);
+      };
       return {
         start: function (name, type, control, meta) {
           const id = 'photo-' + (++uid);
@@ -678,7 +690,7 @@
             id, name: String(name || 'photo'), type: type || 'image', state: 'running',
             error: '', index: m.index || 0, total: m.total || 0,
             postId: m.postId || '', author: m.author || '', tweetUrl: m.tweetUrl || '',
-            url: m.url || '', size: Number(m.size) || 0, bytes: 0,
+            url: m.url || '', native: m.native || '', size: Number(m.size) || 0, bytes: 0,
             createdAt: Date.now(), updatedAt: Date.now(),
             control: control || {}
           });
@@ -698,6 +710,7 @@
                 author: task.author || '', index: task.index || 0, total: task.total || 0,
                 type: task.type || 'image', tweetUrl: task.tweetUrl || '',
                 state, error: task.error || '', size: task.size || task.bytes || 0,
+                source: 'photo', native: task.native || '',
                 createdAt: task.createdAt, updatedAt: task.updatedAt
               });
             } catch (_) {}
@@ -851,6 +864,31 @@
             setTimeout(() => URL.revokeObjectURL(href), 60000);
         }
 
+        // Bounded-parallel photo downloads. The video downloader already runs 5
+        // threads; photo batches used to await each file with an 80ms gap. The
+        // limit is read from storage at batch start so the next run picks up a
+        // settings change without a reload. Pause is honoured at batch boundaries
+        // (in-flight files finish); cancel aborts via the shared signal.
+        async function runPhotoPool(items, opts) {
+            const raw = Number.parseInt(GM_getValue('photo_concurrency', 4), 10);
+            const limit = Math.max(1, Math.min(10, Number.isFinite(raw) ? raw : 4));
+            const total = items.length;
+            let next = 0;
+            const worker = async () => {
+                for (;;) {
+                    if (opts.stopped() || opts.paused()) return;
+                    const i = next++;
+                    if (i >= total) return;
+                    await opts.task(items[i], i);
+                    if (!opts.stopped() && !opts.paused()) {
+                        await new Promise(resolve => setTimeout(resolve, 80));
+                    }
+                }
+            };
+            await Promise.all(Array.from({length: Math.min(limit, total)}, worker));
+            return next;
+        }
+
         const LIGHTBOX_BTN_ID = 'xmd-lightbox-btn';
         const GRID_BTN_ID = 'xmd-grid-btn';
         const GRID_PILL_ID = 'xmd-grid-pill';
@@ -932,7 +970,7 @@
                 const pathUser = (location.pathname.match(/^\/([^/]+)\/status\//) || [])[1] || '';
                 const taskId = photoTasks.start(stem || '原图', 'image', null, {
                     postId: info.id, author: pathUser, index: info.index, total: 1,
-                    url: base,
+                    url: base, native,
                     tweetUrl: pathUser ? 'https://' + location.hostname + '/' + encodeURIComponent(pathUser) + '/status/' + info.id : ''
                 });
                 try {
@@ -995,7 +1033,7 @@
             badge.disabled = true;
             const taskId = photoTasks.start(`${match[2]}-${match[3]}`, 'image', null, {
                 postId: match[2], author: match[1], index: Number(match[3]) || 1, total: 1,
-                url: source.base,
+                url: source.base, native: source.native,
                 tweetUrl: 'https://' + location.hostname + '/' + encodeURIComponent(match[1]) + '/status/' + match[2]
             });
             try {
@@ -1232,32 +1270,36 @@
           const run = pickRun;
           while (run.index < run.items.length && !run.stopping) {
             if (run.paused) break;
-            const item = run.items[run.index];
-            // A pause request during fetch takes effect only at this file boundary:
-            // finish saving and advance the index, otherwise the file is re-fetched
-            // on resume and counted twice.
-            const taskId = photoTasks.start(item.name, 'image', null, {
-              postId: item.postId, author: item.author, index: item.index || 1, total: 1,
-              url: item.base, tweetUrl: item.tweetUrl
+            // One parallel batch; pause is checked at each batch boundary, so
+            // in-flight files finish and are counted exactly once on resume.
+            const batch = run.items.slice(run.index);
+            const claimed = await runPhotoPool(batch, {
+              stopped: () => run.stopping,
+              paused: () => run.paused,
+              task: async item => {
+                const taskId = photoTasks.start(item.name, 'image', null, {
+                  postId: item.postId, author: item.author, index: item.index || 1, total: 1,
+                  url: item.base, native: item.native, tweetUrl: item.tweetUrl
+                });
+                run.ids.push(taskId);
+                try {
+                  const {blob, ext, size} = await fetchImage(item.base, item.native, run.abort?.signal);
+                  saveBlob(blob, `${item.name}.${ext}`);
+                  gridDownloaded.add(item.base);
+                  photoTasks.patch(taskId, 'done', {size});
+                  run.done++;
+                } catch (error) {
+                  const cancelled = run.stopping || error?.name === 'AbortError' || /ABORTED/i.test(error?.message || '');
+                  photoTasks.patch(taskId, cancelled ? 'cancelled' : 'failed',
+                    {error: cancelled ? '已取消' : (error.message || 'DOWNLOAD_FAILED')});
+                  if (!cancelled) run.failed++;
+                  if (!cancelled) console.warn('[X 媒体下载套件] 勾选下载失败', item.base, error);
+                }
+              }
             });
-            run.ids.push(taskId);
-            try {
-              const {blob, ext, size} = await fetchImage(item.base, item.native, run.abort?.signal);
-              saveBlob(blob, `${item.name}.${ext}`);
-              gridDownloaded.add(item.base);
-              photoTasks.patch(taskId, 'done', {size});
-              run.done++;
-            } catch (error) {
-              const cancelled = run.stopping || error?.name === 'AbortError' || /ABORTED/i.test(error?.message || '');
-              photoTasks.patch(taskId, cancelled ? 'cancelled' : 'failed',
-                {error: cancelled ? '已取消' : (error.message || 'DOWNLOAD_FAILED')});
-              if (!cancelled) run.failed++;
-              if (!cancelled) console.warn('[X 媒体下载套件] 勾选下载失败', item.base, error);
-            }
-            run.index++;
+            run.index += claimed;
             if (run.stopping) break;
             updatePickButton();
-            await new Promise(resolve => setTimeout(resolve, 80));
           }
           run.running = false;
           if (run.stopping) {
@@ -1533,36 +1575,41 @@
                 // One record per image (no aggregate row): the panel lists every
                 // file exactly as downloaded, like any other entry.
                 run.ids = [];
-                let done = 0, failed = 0;
-                for (let i = 0; i < list.length; i++) {
-                    if (run.stop) break;
-                    // Honour a pause request at the file boundary.
+                let done = 0, failed = 0, cursor = 0;
+                while (cursor < list.length && !run.stop) {
+                    // Pause holds between batches; in-flight files still finish.
                     while (run.paused && !run.stop) {
                         await new Promise(resolve => setTimeout(resolve, 200));
                     }
                     if (run.stop) break;
-                    const item = list[i];
-                    label.textContent = `下载 ${i + 1}/${list.length}`;
-                    const taskId = photoTasks.start(item.name, 'image', null, {
-                      postId: item.postId, author: item.author, index: item.index || 1, total: 1,
-                      url: item.base, tweetUrl: item.tweetUrl
+                    const batch = list.slice(cursor);
+                    const claimed = await runPhotoPool(batch, {
+                      stopped: () => run.stop,
+                      paused: () => run.paused,
+                      task: async (item, i) => {
+                        label.textContent = `下载 ${Math.min(list.length, cursor + i + 1)}/${list.length}`;
+                        const taskId = photoTasks.start(item.name, 'image', null, {
+                          postId: item.postId, author: item.author, index: item.index || 1, total: 1,
+                          url: item.base, native: item.native, tweetUrl: item.tweetUrl
+                        });
+                        run.ids.push(taskId);
+                        try {
+                            const {blob, ext, size} = await fetchImage(item.base, item.native, run.abort?.signal);
+                            saveBlob(blob, `${item.name}.${ext}`);
+                            gridDownloaded.add(item.base);
+                            photoTasks.patch(taskId, 'done', {size});
+                            done++;
+                        } catch (error) {
+                            // An abort means the user cancelled, not a real failure.
+                            const cancelled = run.stop || error?.name === 'AbortError' || /ABORTED/i.test(error?.message || '');
+                            photoTasks.patch(taskId, cancelled ? 'cancelled' : 'failed',
+                              {error: cancelled ? '已取消' : (error.message || 'DOWNLOAD_FAILED')});
+                            if (!cancelled) failed++;
+                            if (!cancelled) console.warn('[X 媒体下载套件] 原图下载失败', item.base, error);
+                        }
+                      }
                     });
-                    run.ids.push(taskId);
-                    try {
-                        const {blob, ext, size} = await fetchImage(item.base, item.native, run.abort?.signal);
-                        saveBlob(blob, `${item.name}.${ext}`);
-                        gridDownloaded.add(item.base);
-                        photoTasks.patch(taskId, 'done', {size});
-                        done++;
-                    } catch (error) {
-                        // An abort means the user cancelled, not a real failure.
-                        const cancelled = run.stop || error?.name === 'AbortError' || /ABORTED/i.test(error?.message || '');
-                        photoTasks.patch(taskId, cancelled ? 'cancelled' : 'failed',
-                          {error: cancelled ? '已取消' : (error.message || 'DOWNLOAD_FAILED')});
-                        if (!cancelled) failed++;
-                        if (!cancelled) console.warn('[X 媒体下载套件] 原图下载失败', item.base, error);
-                    }
-                    await new Promise(resolve => setTimeout(resolve, 80));
+                    cursor += claimed;
                 }
                 if (failed) mediaDownloader.toast(`原图下载完成 ${done} 张，失败 ${failed} 张`, 'error');
                 else mediaDownloader.toast(`原图下载完成 ${done} 张`);
@@ -1619,12 +1666,61 @@
             setInterval(syncFloating, 500);
         }
 
-        return {init, registerMenu};
+        // Re-download a failed photo through the SAME pipeline that produced it:
+        // fetchImage (with its PNG/format fallbacks) + saveBlob. Called from the
+        // panel when a persisted record carries source:'photo'. Records retried
+        // through GM_download would get a different (often 404) result.
+        async function retryPhoto(record) {
+            const base = record.url;
+            if (!base) throw new Error('NO_URL');
+            const native = record.native || (/\.(jpe?g|png|webp|gif)$/i.exec(base.split('?')[0]) || [])[1] || 'jpg';
+            const taskId = photoTasks.start(record.name, record.type || 'image', null, {
+                postId: record.postId, author: record.author, index: record.index || 1,
+                total: record.total || 1, url: base, native,
+                tweetUrl: record.tweetUrl || ''
+            });
+            try {
+                const {blob, ext, size} = await fetchImage(base, native);
+                saveBlob(blob, `${String(record.name).replace(/\.[^.]+$/, '')}.${ext}`);
+                photoTasks.patch(taskId, 'done', {size});
+                return true;
+            } catch (error) {
+                photoTasks.patch(taskId, 'failed', {error: error.message || 'DOWNLOAD_FAILED'});
+                throw error;
+            }
+        }
+
+        return {init, registerMenu, retryPhoto};
     })();
 
     // ---Media Downloader ---
     const mediaDownloader = (function () {
         const filename = 'twitter_{user-name}(@{user-id})_{date-time}_{status-id}_{file-type}';
+        // In-memory ring of download events, rendered by the "日志诊断" settings
+        // page so progress fields can be inspected without opening DevTools.
+        const diagLog = [];
+        const DIAG_LIMIT = 200;
+        const diagAdd = entry => {
+            diagLog.push(Object.assign({at: Date.now()}, entry));
+            if (diagLog.length > DIAG_LIMIT) diagLog.splice(0, diagLog.length - DIAG_LIMIT);
+        };
+        // Wall-clock timing per transfer, kept outside the capped ring so a
+        // large download's start/finish is never pushed out by progress spam.
+        // Trace of the auto-download-on-like click handler: which step accepted
+        // or rejected a click, shown on the diagnostics page.
+        const likeDiag = [];
+        const likeDiagAdd = step => {
+            likeDiag.push({at: Date.now(), step});
+            if (likeDiag.length > 60) likeDiag.splice(0, likeDiag.length - 60);
+        };
+        const diagTiming = [];
+        const diagTimingStart = (id, name, url, total) => {
+            const t = {id, name: String(name || ''), url: String(url || '').slice(0, 120),
+              startAt: Date.now(), finishAt: 0, bytes: 0, total: Number(total) || 0, ok: false};
+            diagTiming.push(t);
+            if (diagTiming.length > 40) diagTiming.splice(0, diagTiming.length - 40);
+            return t;
+        };
 
 const TMD = (function () {
   let lang, host, history, show_sensitive, skip_downloaded, prefer_png, auto_download_on_like, download_interval, stop_before_date_enabled, stop_before_date, consecutive_skip_limit_enabled, consecutive_skip_limit, nextFetchAt = 0;
@@ -1666,7 +1762,7 @@ const TMD = (function () {
     // says something recognisable instead of a bare numeric post id.
     let name = '帖子 ' + postId, author = '';
     try {
-      const rows = (downloader.records.all() || []).filter(r => String(r.postId) === String(postId));
+      const rows = downloader.records.findByPostId(postId);
       if (rows.length) {
         const first = rows[0];
         author = first.author || '';
@@ -1763,6 +1859,29 @@ const TMD = (function () {
     const number = Number.parseFloat(value);
     return Number.isFinite(number) ? Math.min(3600, Math.max(1, number)) : 3;
   };
+  // Page classification for the per-page auto-download-on-like switches.
+  // Order matters: photo/status are more specific than profile.
+  const LIKE_PAGE_TYPES = ['home', 'profile', 'status', 'media', 'photo', 'likes', 'other'];
+  // Single-segment X routes that are NOT a profile handle.
+  const RESERVED_ROOTS = new Set(['home', 'explore', 'notifications', 'messages',
+    'search', 'settings', 'compose', 'bookmarks', 'i', 'jobs', 'communities',
+    'premium', 'account', 'login', 'logout', 'signup', 'tos', 'privacy', 'download']);
+  const likePageType = () => {
+    const p = location.pathname.replace(/\/+$/, '') || '/';
+    if (p === '/home') return 'home';
+    if (/^\/i\/history(\/likes)?$/.test(p)) return 'likes';
+    if (/^\/[^/]+\/status\/\d+\/photo\/\d+/.test(p)) return 'photo';
+    if (/^\/[^/]+\/status\/\d+/.test(p)) return 'status';
+    if (/^\/[^/]+\/media$/.test(p)) return 'media';
+    // A bare /<handle> is a profile, but /explore, /notifications and friends
+    // are single-segment system routes and must not be treated as profiles.
+    if (/^\/[^/]+$/.test(p) && !RESERVED_ROOTS.has(p.slice(1).toLowerCase())) return 'profile';
+    return 'other';
+  };
+  const likePageEnabled = type => {
+    const v = GM_getValue('like_pages', null);
+    return !(v && typeof v === 'object' && v[type] === false); // default: all on
+  };
   const normalizeConsecutiveSkipLimit = value => Math.max(1, Number.parseInt(value, 10) || 50);
   const normalizeStopBeforeDate = value => {
     const match = String(value || '').trim().match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/);
@@ -1821,6 +1940,51 @@ const TMD = (function () {
       this.detect(document.body);
       this.initBulkDownload();
       this.initAutoDownloadOnLike();
+      this.initCrossTabSync();
+    },
+    // Another tab finishing a download should show up here without a reload.
+    // Only storage keys change (never in-memory state), so we invalidate the
+    // affected day bucket and re-render once, throttled.
+    initCrossTabSync: function () {
+      if (typeof GM_addValueChangeListener !== 'function') return;
+      const DAY_PREFIX = 'download_records_';
+      const INDEX_KEY = 'download_records_index';
+      let pending = null, timer = null;
+      const flush = () => {
+        timer = null;
+        if (pending === null) return;
+        const changed = pending;
+        pending = null;
+        try {
+          mediaDownloader.records.invalidate(changed);
+          document.dispatchEvent(new Event('xmd-records-external'));
+        } catch (_) {}
+      };
+      const onKey = key => {
+        if (typeof key !== 'string') return;
+        if (key !== INDEX_KEY && !key.startsWith(DAY_PREFIX)) return;
+        pending = key;
+        if (!timer) timer = setTimeout(flush, 300);
+      };
+      const listen = key => {
+        try {
+          GM_addValueChangeListener(key, (_k, _old, _new, remote) => {
+            if (!remote) return; // our own write, already rendered here
+            onKey(key);
+          });
+        } catch (_) {}
+      };
+      listen(INDEX_KEY);
+      // Day buckets are created over time, so register a listener on demand
+      // whenever the index changes. A bounded sweep keeps this cheap.
+      const sweep = () => {
+        try {
+          const days = GM_getValue(INDEX_KEY, []) || [];
+          if (Array.isArray(days)) days.forEach(day => listen(DAY_PREFIX + day));
+        } catch (_) {}
+      };
+      sweep();
+      GM_addValueChangeListener(INDEX_KEY, () => setTimeout(sweep, 0));
     },
     detect: function(node) {
       if (!node || node.nodeType !== Node.ELEMENT_NODE) return;
@@ -1849,45 +2013,122 @@ const TMD = (function () {
       const findArticleByStatusId = statusId => Array.from(document.querySelectorAll('article'))
         .find(article => this.getStatusId(article) === statusId);
       const downloadLikedTweet = async (statusId, article, attempt = 0) => {
-        if (!auto_download_on_like) return;
+        if (!auto_download_on_like) { likeDiagAdd('async:master-off'); return; }
         // Profile / video tabs re-render the card after a Like, so hold the node
         // captured at click time and only re-query if React replaced it.
         if (!article || !article.isConnected) article = findArticleByStatusId(statusId);
         if (!article) {
+          likeDiagAdd('async:no-article:' + attempt);
           if (attempt < 4) { await this.delay(250); return downloadLikedTweet(statusId, article, attempt + 1); }
+          likeDiagAdd('async:giveup-article');
           return;
         }
+        likeDiagAdd('async:article-ok');
 
         // Rebuild the normal inline control after X/React finishes the Like update.
         this.addButtonTo(article, true);
         const downloadBtn = article.querySelector('.tmd-down:not(.tmd-img)');
         if (!downloadBtn) {
+          likeDiagAdd('async:no-button:' + attempt);
           if (attempt < 4) { await this.delay(250); return downloadLikedTweet(statusId, article, attempt + 1); }
+          likeDiagAdd('async:giveup-button');
           return;
         }
+        likeDiagAdd('async:click');
         await this.click(downloadBtn, statusId, history.includes(statusId));
+        likeDiagAdd('async:done');
       };
       document.addEventListener('click', event => {
-        if (!auto_download_on_like) return;
+        likeDiagAdd('click:' + location.pathname);
+        if (!auto_download_on_like) { likeDiagAdd('stop:master-off'); return; }
+        const pageType = likePageType();
+        if (!likePageEnabled(pageType)) { likeDiagAdd('stop:page-off:' + pageType); return; }
+        likeDiagAdd('page:' + pageType + ':on');
         const target = event.target instanceof Element ? event.target : event.target.parentElement;
-        const likeButton = target && target.closest('[data-testid="like"]');
-        if (!likeButton) return;
-        // aria-pressed still reflects the state BEFORE this click: true means
-        // the user is removing a like, which must not start a download.
-        if (likeButton.getAttribute('aria-pressed') === 'true') return;
-        // Timeline cards are articles, but profile/video tabs wrap the status
-        // link at a different depth. Climb from the heart until one resolves.
+        // Record what was actually clicked so a selector mismatch is diagnosable
+        // instead of blind. Kept short: tag + testid + role + aria-label.
+        const chain = [];
+        for (let node = target, i = 0; node && i < 7; node = node.parentElement, i++) {
+          const tag = (node.tagName || '').toLowerCase();
+          const tid = node.getAttribute && node.getAttribute('data-testid');
+          const role = node.getAttribute && node.getAttribute('role');
+          const al = node.getAttribute && node.getAttribute('aria-label');
+          chain.push(tag + (tid ? '#' + tid : '') + (role ? '[' + role + ']' : '') + (al ? '{' + al.slice(0, 24) + '}' : ''));
+        }
+        const found = target && target.closest([
+          '[data-testid="like"]', '[data-testid="like-button"]',
+          '[data-testid*="like" i]', '[aria-label*="like" i]',
+          '[aria-label*="喜欢"]', '[aria-label*="赞"]', '[aria-label*="いいね"]'
+        ].join(','));
+        // Fallback: any toggle ancestor whose label or testid reads as a "like".
+        let likeButton = found;
+        if (!likeButton && target) {
+          const toggle = target.closest('[aria-pressed]');
+          if (toggle) {
+            const hay = ((toggle.getAttribute('aria-label') || '') + ' ' +
+              (toggle.getAttribute('data-testid') || '')).toLowerCase();
+            if (/like|喜欢|赞|いいね/.test(hay)) likeButton = toggle;
+          }
+        }
+        // Last resort: walk the full composed path. This survives Shadow DOM,
+        // Xray wrappers and any wrapper whose closest() misses.
+        if (!likeButton && typeof event.composedPath === 'function') {
+          for (const node of event.composedPath()) {
+            if (!node || node.nodeType !== 1) continue;
+            const tid = (node.getAttribute && node.getAttribute('data-testid')) || '';
+            const al = (node.getAttribute && node.getAttribute('aria-label')) || '';
+            if (/^like/i.test(tid) || /like|喜欢|赞|いいね/i.test(al)) { likeButton = node; break; }
+          }
+        }
+        if (!likeButton) { likeDiagAdd('stop:no-button:' + chain.join('<')); return; }
+        likeDiagAdd('button:' + (found ? 'selector' : 'path'));
+        const toggle = likeButton.matches('[aria-pressed]') ? likeButton
+          : likeButton.querySelector('[aria-pressed]') || likeButton.parentElement?.querySelector('[aria-pressed]');
+        const pressed = toggle && toggle.getAttribute('aria-pressed');
+        // In capture phase this is the state BEFORE the click. true = unlike.
+        // Only skip when explicitly true; a missing attribute must not block.
+        if (pressed === 'true') { likeDiagAdd('stop:was-liked'); return; }
+        likeDiagAdd('pressed:' + (pressed || 'none'));
+
         let article = likeButton.closest('article');
         let statusId = article && this.getStatusId(article);
         if (!statusId) {
-          for (let node = likeButton, i = 0; node && i < 8; node = node.parentElement, i++) {
+          for (let node = likeButton, i = 0; node && i < 12; node = node.parentElement, i++) {
             statusId = this.getStatusId(node);
             if (statusId) break;
           }
         }
-        if (!statusId || requestedStatusIds.has(statusId)) return;
+        // Detail / photo pages carry the status id in the URL itself; if the
+        // card markup changed, fall back to that instead of giving up.
+        if (!statusId) {
+          const m = location.pathname.match(/\/status\/(\d+)/);
+          if (m) statusId = m[1];
+        }
+        likeDiagAdd('status:' + (statusId || 'none'));
+
+        // Photo detail: the image on screen belongs to the opened post. Liking
+        // THAT post (bottom bar or the side card — they are the same like) must
+        // download the current original image. Liking a REPLY in the thread is a
+        // different post and must download that reply's own media instead.
+        if (pageType === 'photo') {
+          const opened = (location.pathname.match(/\/status\/(\d+)\/photo\/\d+/) || [])[1];
+          if (!opened || !statusId || statusId === opened) {
+            const lb = document.getElementById('xmd-lightbox-btn');
+            if (lb && !lb.hidden && !lb.disabled) {
+              likeDiagAdd('photo:lightbox');
+              window.setTimeout(() => { try { lb.click(); } catch (_) {} }, 250);
+            } else {
+              likeDiagAdd('photo:no-button');
+            }
+            return;
+          }
+          likeDiagAdd('photo:reply-like:' + statusId);
+          // Fall through: a reply is a normal post; download its own media.
+        }
+        if (!statusId || requestedStatusIds.has(statusId)) { likeDiagAdd('stop:no-status-or-busy'); return; }
 
         requestedStatusIds.add(statusId);
+        likeDiagAdd('fire');
         // Let X apply the Like state, then use the card we captured at click time.
         window.setTimeout(() => downloadLikedTweet(statusId, article).catch(console.error).finally(() => requestedStatusIds.delete(statusId)), 250);
       }, true);
@@ -2613,14 +2854,19 @@ const TMD = (function () {
       // Nothing is written while the dialog is open. Every control stages its
       // value in `draft`; 完成 commits the whole object, 取消 throws it away.
       const DEFAULTS = {
-        download_interval: 3, prefer_png: false, auto_download_on_like: true,
+        download_interval: 3, photo_concurrency: 4, prefer_png: false, auto_download_on_like: true,
+        like_pages: {home: true, profile: true, status: true, media: true, photo: true, likes: true, other: true},
         show_sensitive: false, stop_at_previous: true,
         stop_before_date_enabled: false, stop_before_date: '',
         consecutive_skip_limit_enabled: true, consecutive_skip_limit: 50,
         save_history: true, confirm_redownload: false, filename
       };
       const draft = {
-        download_interval, prefer_png, auto_download_on_like, show_sensitive,
+        download_interval, photo_concurrency: Number.parseInt(GM_getValue('photo_concurrency', 4), 10) || 4,
+        prefer_png, auto_download_on_like,
+        like_pages: Object.assign({home: true, profile: true, status: true, media: true, photo: true, likes: true, other: true},
+          GM_getValue('like_pages', {}) || {}),
+        show_sensitive,
         stop_at_previous: GM_getValue('stop_at_previous', true) !== false,
         stop_before_date_enabled, stop_before_date,
         consecutive_skip_limit_enabled, consecutive_skip_limit,
@@ -2706,7 +2952,50 @@ const TMD = (function () {
         draft.download_interval = value;
       };
       checkbox(speed, lang.settings.preferPng, 'prefer_png');
-      checkbox(speed, lang.dialog.auto_download_on_like, 'auto_download_on_like');
+      // Master switch = the whole feature on/off. When off, the chips stay
+      // clickable and keep their own selection, but render muted so it is clear
+      // nothing triggers regardless of which pages are ticked.
+      const likeMaster = checkbox(speed, lang.dialog.auto_download_on_like, 'auto_download_on_like');
+      const L = lang.settings.likePages;
+      const chips = el(speed, 'div', undefined, 'xmd-like-chips');
+      const chipNodes = [];
+      const syncMasterLook = () => {
+        chips.classList.toggle('is-muted', !draft.auto_download_on_like);
+      };
+      for (const type of LIKE_PAGE_TYPES) {
+        const chip = el(chips, 'button', undefined, 'xmd-like-chip');
+        chip.type = 'button';
+        chip.textContent = L[type];
+        chip.setAttribute('aria-pressed', 'true');
+        const applyChip = () => {
+          const on = draft.like_pages[type] !== false;
+          chip.classList.toggle('is-on', on);
+          chip.classList.toggle('is-off', !on);
+          chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+          chip.title = draft.auto_download_on_like === false ? L.masterOff : (on ? L.on : L.off);
+        };
+        chip.onclick = () => {
+          draft.like_pages[type] = draft.like_pages[type] === false;
+          applyChip();
+        };
+        chipNodes.push({type, chip, applyChip});
+        applyChip();
+      }
+      likeMaster.addEventListener('change', () => {
+        syncMasterLook();
+        chipNodes.forEach(({applyChip}) => applyChip()); // refresh titles too
+      });
+      controls.push({key: 'auto_download_on_like', sync: value => {
+        draft.auto_download_on_like = value !== false;
+        syncMasterLook();
+        chipNodes.forEach(({applyChip}) => applyChip());
+      }});
+      syncMasterLook();
+      controls.push({key: 'like_pages', sync: value => {
+        // Restore-defaults hands us the DEFAULTS object; mirror it then redraw.
+        if (value && typeof value === 'object') Object.assign(draft.like_pages, value);
+        chipNodes.forEach(({applyChip}) => applyChip());
+      }});
       checkbox(speed, lang.dialog.show_sensitive, 'show_sensitive');
 
       const naming = section('naming', lang.settings.sections.naming, 'file-text');
@@ -2750,6 +3039,13 @@ const TMD = (function () {
       }
 
       const filters = section('filters', lang.settings.sections.filters, 'list-filter');
+      const photoConc = field(filters, lang.settings.photoConcurrency, 'number', 'photo_concurrency');
+      photoConc.min = '1'; photoConc.max = '10'; photoConc.step = '1';
+      photoConc.onchange = () => {
+        const value = Math.max(1, Math.min(10, Number.parseInt(photoConc.value, 10) || 4));
+        photoConc.value = value;
+        draft.photo_concurrency = value;
+      };
       checkbox(filters, lang.settings.stopAtPrevious, 'stop_at_previous');
       // Each value field shares a row with the switch that enables it, so the
       // two controls read as one setting instead of two unrelated rows.
@@ -2826,6 +3122,154 @@ const TMD = (function () {
           say(lang.settings.historyCleared);
         } catch (error) { say(lang.settings.clearFailed + error.message); }
       }, false, 'trash-2');
+
+      // Diagnostics page: shows what the download callbacks actually saw, so
+      // byte-level progress and the like-click trace can be checked in-app.
+      const diagnostics = section('diagnostics', lang.settings.sections.diagnostics, 'circle-alert');
+      const D = lang.settings.diagnostics;
+      const diagTable = el(diagnostics, 'div', undefined, 'xmd-diag-table');
+      const diagVerdict = el(diagnostics, 'div', undefined, 'xmd-diag-verdict');
+      const diagText = el(diagnostics, 'textarea');
+      diagText.readOnly = true;
+      diagText.rows = 8;
+      diagText.setAttribute('aria-label', D.copyLabel);
+      const diagActions = el(diagnostics, 'div', undefined, 'tmd-settings-actions');
+      button(diagActions, D.refresh, () => { renderDiag(); say(D.refreshed); }, false, 'rotate-ccw');
+      button(diagActions, D.copy, () => {
+        diagText.value = buildDiagReport();
+        diagText.focus(); diagText.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (_) {}
+        if (!ok && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(diagText.value).then(() => say(D.copied), () => say(D.copyFailed));
+        } else say(ok ? D.copied : D.copyFailed);
+      }, false, 'clipboard-list');
+      button(diagActions, D.clear, () => { this.downloader.diagClear(); renderDiag(); say(D.cleared); }, false, 'trash-2');
+
+      // Objective speed straight from the event log timestamps and loaded bytes.
+      // Deliberately independent of the live EMA rate, so the two can be compared.
+      const humanRate = n => {
+        if (!n || n <= 0) return '-';
+        const units = ['B/s', 'KB/s', 'MB/s', 'GB/s'];
+        let v = n, i = 0;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return (v >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, '') + ' ' + units[i];
+      };
+      const humanSize = n => {
+        if (!n || n <= 0) return '-';
+        const units = ['B', 'KB', 'MB', 'GB'];
+        let v = n, i = 0;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return (v >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, '') + ' ' + units[i];
+      };
+      const measureLogSpeed = events => {
+        const pts = events.filter(e => e.kind === 'progress' && typeof e.loaded === 'number' && typeof e.at === 'number')
+          .map(e => ({at: e.at, loaded: e.loaded}));
+        if (pts.length < 2) return null;
+        const first = pts[0], last = pts[pts.length - 1];
+        const span = last.at - first.at;
+        const bytes = last.loaded - first.loaded;
+        const overall = span > 0 && bytes > 0 ? bytes * 1000 / span : null;
+        const cutoff = last.at - 1500;
+        const recent = pts.filter(p => p.at >= cutoff);
+        let recentRate = null;
+        if (recent.length >= 2) {
+          const rSpan = recent[recent.length - 1].at - recent[0].at;
+          const rBytes = recent[recent.length - 1].loaded - recent[0].loaded;
+          if (rSpan > 0 && rBytes > 0) recentRate = rBytes * 1000 / rSpan;
+        }
+        return {overall, recentRate, bytes, span, count: pts.length};
+      };
+      // Authoritative speed: bytes actually transferred over the whole wall-clock
+      // span of one transfer. Immune to progress-event batching/coalescing.
+      const wallSpeed = () => {
+        const list = this.downloader.diagTiming();
+        if (!list.length) return null;
+        const t = list[0];
+        const ms = (t.finishAt || Date.now()) - t.startAt;
+        const bytes = t.bytes || t.total || 0;
+        if (ms <= 0 || bytes <= 0) return null;
+        return {bytes, ms, rate: bytes * 1000 / ms,
+          name: t.name, total: t.total, ok: t.ok, done: !!t.finishAt};
+      };
+
+      const buildDiagReport = () => {
+        const events = this.downloader.diagEvents();
+        const m = measureLogSpeed(events);
+        const w = wallSpeed();
+        const summary = 'wall-speed: ' + (w ? humanRate(w.rate) + ' (' + humanSize(w.bytes) + ' / ' +
+          (w.ms / 1000).toFixed(2) + 's, ' + (w.done ? 'done' : 'ongoing') + ')' : '-') +
+          ' | log-speed(unreliable): overall=' + (m && m.overall ? humanRate(m.overall) : '-') +
+          ' | samples=' + (m ? m.count : 0);
+        const lines = ['X Media Suite · Download diagnostics',
+          'time: ' + new Date().toISOString(),
+          'version: ' + SCRIPT_VERSION,
+          'events: ' + events.length, summary,
+          w ? 'transfer: name=' + w.name + ' | total=' + w.total + ' | bytes=' + w.bytes +
+            ' | start=' + new Date(Date.now() - w.ms).toISOString() + ' | elapsed=' + (w.ms / 1000).toFixed(2) + 's' : '',
+          'like-trace: ' + this.downloader.diagLike().map(x =>
+            new Date(x.at).toISOString().slice(11, 23) + ' ' + x.step).join(' -> '),
+          ''];
+        events.forEach((e, i) => {
+          const fields = ['at=' + new Date(e.at).toISOString(), 'kind=' + e.kind];
+          if (e.where) fields.push('source=' + e.where);
+          if (e.mode) fields.push('mode=' + e.mode);
+          if (e.scriptHandler) fields.push('handler=' + e.scriptHandler);
+          if (e.useBlobSave !== undefined) fields.push('useBlobSave=' + e.useBlobSave);
+          if (e.shape) fields.push('shape=' + e.shape);
+          if (e.keys) fields.push('keys=[' + e.keys.join(',') + ']');
+          if (e.loaded !== undefined && e.loaded !== null) fields.push('loaded=' + e.loaded);
+          if (e.total !== undefined && e.total !== null) fields.push('total=' + e.total);
+          if (e.lengthComputable !== undefined) fields.push('lengthComputable=' + e.lengthComputable);
+          if (e.name) fields.push('name=' + e.name);
+          if (e.ok !== undefined) fields.push('ok=' + e.ok);
+          if (e.error) fields.push('error=' + e.error);
+          lines.push('#' + (i + 1) + ' ' + fields.join(' | '));
+        });
+        return lines.join('\n');
+      };
+      const renderDiag = () => {
+        const events = this.downloader.diagEvents();
+        const progress = events.filter(e => e.kind === 'progress');
+        const bytes = progress.filter(e => e.loaded !== null || e.total !== null);
+        diagTable.replaceChildren();
+        const addRow = (k, v) => {
+          const row = el(diagTable, 'div', undefined, 'xmd-about-row');
+          el(row, 'span', k, 'xmd-about-key');
+          el(row, 'span', v, 'xmd-about-val');
+        };
+        addRow(D.eventCount, String(events.length));
+        addRow(D.progressCount, String(progress.length));
+        addRow(D.byteFields, String(bytes.length));
+        const env = events.find(e => e.kind === 'start') || events[0];
+        if (env) {
+          addRow('downloadMode', String(env.mode || 'unknown'));
+          addRow('scriptHandler', String(env.scriptHandler || 'unknown'));
+          addRow('useBlobSave', String(!!env.useBlobSave));
+        }
+        const source = progress.find(e => e.where) || {};
+        addRow('source', String(source.where || '-'));
+        addRow('loaded', source.loaded === null || source.loaded === undefined ? '-' : String(source.loaded));
+        addRow('total', source.total === null || source.total === undefined ? '-' : String(source.total));
+        addRow('lengthComputable', source.lengthComputable === undefined ? '-' : String(source.lengthComputable));
+        addRow('keys', source.keys ? source.keys.join(', ') : '-');
+        const w = wallSpeed();
+        addRow(D.wallSpeed, w ? humanRate(w.rate) + (w.done ? '' : ' (进行中)') : '-');
+        addRow(D.wallBytes, w ? humanSize(w.bytes) + ' / ' + (w.ms / 1000).toFixed(2) + 's' : '-');
+        const m = measureLogSpeed(events);
+        addRow(D.logOverall, m && m.overall ? humanRate(m.overall) + ' (不可靠)' : '-');
+        addRow(D.logRecent, m && m.recentRate ? humanRate(m.recentRate) + ' (不可靠)' : '-');
+        addRow(D.logWindow, m ? humanSize(m.bytes) + ' / ' + (m.span / 1000).toFixed(2) + 's' : '-');
+        let verdict;
+        if (!events.length) verdict = D.verdictNone;
+        else if (!progress.length) verdict = D.verdictNoProgress;
+        else if (!bytes.length) verdict = D.verdictNoBytes;
+        else verdict = D.verdictBytes;
+        diagVerdict.dataset.verdict = bytes.length && progress.length ? 'ok' : 'wait';
+        diagVerdict.textContent = verdict;
+        diagText.value = buildDiagReport();
+      };
+      renderDiag();
 
       // About sits at the foot of the rail. Its tab carries the app art rather
       // than a line glyph, so the icon there has to replace the default markup.
@@ -3113,68 +3557,158 @@ const TMD = (function () {
     // Persistent file-level download records: the panel reads from here so its
     // history survives reloads, unlike the in-memory task map.
     records: (function () {
-      const KEY = 'download_records';
-      const LIMIT = 800;
+      // One bucket per calendar day instead of a single array: a batch only ever
+      // rewrites TODAY's bucket, so writing stays cheap no matter how much
+      // history accumulates. The index lists the days that exist, newest first.
+      const DAY_PREFIX = 'download_records_';
+      const INDEX_KEY = 'download_records_index';
+      const LEGACY_KEY = 'download_records'; // single-array format used before 1.2
       const cache = new Map();
+      const loadedDays = new Set();
+      const dirtyDays = new Set();
       const probeCache = new Map(); // url -> bytes, from Content-Length HEAD
       const probing = new Set();
       const probeWaiters = new Map(); // url -> Set<callback> (rows rebuilt on each render)
-      let loaded = false, flushTimer = null;
+      let index = null;         // ['YYYY-MM-DD', ...] newest first
+      let loaded = false, flushTimer = null, indexDirty = false, writeFails = 0;
       const keyOf = r => String(r.postId || 'x') + '|' + String(r.index || 0) + '|' + String(r.name || '');
-      const flush = async () => {
+      const dayOf = ts => {
+        const d = new Date(Number(ts) || Date.now());
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      };
+      const saveIndex = () => {
+        indexDirty = false;
+        try { GM_setValue(INDEX_KEY, index); } catch (_) { writeFails++; }
+      };
+      const flush = () => {
         flushTimer = null;
-        const rows = Array.from(cache.values()).sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
-        const trimmed = rows.length > LIMIT ? rows.slice(rows.length - LIMIT) : rows;
-        if (trimmed.length !== rows.length) {
-          cache.clear();
-          trimmed.forEach(r => cache.set(keyOf(r), r));
+        if (indexDirty) saveIndex();
+        for (const day of Array.from(dirtyDays)) {
+          dirtyDays.delete(day);
+          const rows = Array.from(cache.values())
+            .filter(r => dayOf(r.createdAt) === day)
+            .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+          try { GM_setValue(DAY_PREFIX + day, rows); } catch (_) { writeFails++; }
         }
-        try { await GM_setValue(KEY, trimmed); } catch (_) {}
       };
       const schedule = () => { if (!flushTimer) flushTimer = setTimeout(flush, 250); };
+      // Pull one day's bucket into the cache (idempotent). A day holds at most a
+      // few hundred records, so this stays cheap.
+      const ensureDay = day => {
+        if (!day || loadedDays.has(day)) return;
+        loadedDays.add(day);
+        try {
+          const stored = GM_getValue(DAY_PREFIX + day, []);
+          (Array.isArray(stored) ? stored : []).forEach(r => {
+            if (!r || !r.name) return;
+            // Tasks still "running" when the page closed are stale: mark them
+            // interrupted so they never show as permanently active.
+            if (['running', 'queued', 'retrying'].includes(r.state)) {
+              r.state = 'failed';
+              r.error = r.error || '页面关闭时未完成';
+            }
+            cache.set(keyOf(r), r);
+          });
+        } catch (_) {}
+      };
+      const ensureIndex = () => {
+        if (index) return;
+        index = [];
+        try {
+          const stored = GM_getValue(INDEX_KEY, null);
+          if (Array.isArray(stored)) index = stored.filter(d => typeof d === 'string');
+        } catch (_) {}
+      };
       return {
         keyOf,
+        dayOf,
         load: function () {
           if (loaded) return;
           loaded = true;
+          ensureIndex();
+          // One-time migration of the old single-array ledger. Every bucket is
+          // written BEFORE the legacy key is cleared, so an interrupted
+          // migration cannot lose history.
           try {
-            const stored = GM_getValue(KEY, []);
-            (Array.isArray(stored) ? stored : []).forEach(r => {
-              if (!r || !r.name) return;
-              // Tasks that were still running when the page closed are stale:
-              // mark them interrupted so they never show as permanently active.
-              if (['running', 'queued', 'retrying'].includes(r.state)) {
-                r.state = 'failed';
-                r.error = r.error || '页面关闭时未完成';
-              }
-              cache.set(keyOf(r), r);
-            });
+            const legacy = GM_getValue(LEGACY_KEY, null);
+            if (Array.isArray(legacy) && legacy.length) {
+              const buckets = new Map();
+              legacy.forEach(r => {
+                if (!r || !r.name) return;
+                if (['running', 'queued', 'retrying'].includes(r.state)) {
+                  r.state = 'failed';
+                  r.error = r.error || '页面关闭时未完成';
+                }
+                const day = dayOf(r.createdAt);
+                if (!buckets.has(day)) buckets.set(day, []);
+                buckets.get(day).push(r);
+              });
+              buckets.forEach((rows, day) => {
+                try {
+                  const existing = GM_getValue(DAY_PREFIX + day, []);
+                  const merged = new Map();
+                  (Array.isArray(existing) ? existing : []).forEach(r => merged.set(keyOf(r), r));
+                  rows.forEach(r => merged.set(keyOf(r), r));
+                  GM_setValue(DAY_PREFIX + day, Array.from(merged.values()));
+                  if (!index.includes(day)) index.push(day);
+                } catch (_) { writeFails++; }
+              });
+              index.sort().reverse();
+              saveIndex();
+              try { GM_setValue(LEGACY_KEY, []); } catch (_) {}
+              buckets.forEach((rows, day) => {
+                loadedDays.add(day);
+                rows.forEach(r => cache.set(keyOf(r), r));
+              });
+            }
           } catch (_) {}
+          // Materialise the newest days so the panel has content immediately.
+          this.ensureRecent(7);
         },
+        // Load the newest `n` day buckets (idempotent).
+        ensureRecent: function (n) {
+          ensureIndex();
+          index.slice(0, Math.max(0, n)).forEach(day => ensureDay(day));
+        },
+        dayCount: function () { ensureIndex(); return index.length; },
+        writeFailures: function () { return writeFails; },
         remember: function (record) {
           this.load();
+          const day = dayOf(record.createdAt);
+          ensureDay(day); // never rewrite a bucket we have not fully read
           cache.set(keyOf(record), {
             name: record.name, url: record.url, postId: record.postId, author: record.author,
             index: record.index, total: record.total, type: record.type, tweetUrl: record.tweetUrl,
             state: record.state, error: record.error || '',
+            // Which pipeline wrote this: photo path (fetchImage, needs `native`)
+            // or the GM_download path. Retry must use the same one.
+            source: record.source || '', native: record.native || '',
             size: Number(record.size) || 0,
             createdAt: record.createdAt, updatedAt: record.updatedAt
           });
+          if (!index.includes(day)) { index.push(day); index.sort().reverse(); indexDirty = true; }
+          dirtyDays.add(day);
           schedule();
         },
         forget: function (key) {
           this.load();
-          if (cache.delete(key)) schedule();
+          const record = cache.get(key);
+          if (!record) return;
+          cache.delete(key);
+          dirtyDays.add(dayOf(record.createdAt));
+          schedule();
         },
         setSize: function (key, size) {
           this.load();
           const record = cache.get(key);
           if (!record || !size || record.size) return;
           record.size = size;
+          dirtyDays.add(dayOf(record.createdAt));
           schedule();
         },
-        // GM_download cannot report bytes, so ask the CDN for Content-Length once
-        // per URL (HEAD, cached, only when the panel actually shows the record).
+        // Fallback file size for records that never reported live bytes (e.g.
+        // a completed download from an earlier session): one cached HEAD per URL.
+        // Live downloads get their size straight from onprogress.total.
         probeSize: function (url, onSize) {
           if (!url) return;
           if (probeCache.has(url)) { const hit = probeCache.get(url); if (hit > 0) onSize(hit); return; }
@@ -3215,14 +3749,99 @@ const TMD = (function () {
             }
           } catch (_) { done(0); }
         },
+        // Clears across EVERY day bucket, not just the ones currently loaded.
+        // Runs bucket-by-bucket so an old day's untouched rows are never lost.
         clear: function (states) {
           this.load();
+          ensureIndex();
           let changed = false;
-          for (const [k, r] of cache) {
-            if (states.includes(r.state)) { cache.delete(k); changed = true; }
+          for (const day of index) {
+            let rows;
+            try { rows = GM_getValue(DAY_PREFIX + day, []); } catch (_) { continue; }
+            if (!Array.isArray(rows) || !rows.length) continue;
+            const kept = rows.filter(r => {
+              const drop = states.includes(r.state);
+              if (drop) changed = true;
+              return !drop;
+            });
+            if (kept.length === rows.length) continue;
+            try { GM_setValue(DAY_PREFIX + day, kept); } catch (_) { writeFails++; continue; }
+            // Mirror the change into the cache too.
+            rows.forEach(r => { if (states.includes(r.state)) cache.delete(keyOf(r)); });
+            // Drop the day from the index once its bucket is empty, otherwise
+            // "load older days" would keep counting phantom days.
+            if (!kept.length) {
+              const at = index.indexOf(day);
+              if (at >= 0) index.splice(at, 1);
+              try { GM_setValue(DAY_PREFIX + day, []); } catch (_) {}
+            }
           }
-          if (changed) schedule();
+          if (changed) { indexDirty = true; schedule(); }
           return changed;
+        },
+        // Another tab wrote to storage: drop the day caches so the next read
+        // picks up its changes. Kept cheap — only invalidates, never re-renders.
+        invalidate: function (changedKey) {
+          ensureIndex();
+          if (changedKey === INDEX_KEY) {
+            index = null;
+            ensureIndex();
+            return;
+          }
+          if (typeof changedKey === 'string' && changedKey.startsWith(DAY_PREFIX)) {
+            const day = changedKey.slice(DAY_PREFIX.length);
+            if (!loadedDays.has(day)) return; // not cached here, nothing stale
+            // Remove this day's rows from the cache, then reload them.
+            for (const [k, r] of cache) {
+              if (dayOf(r.createdAt) === day) cache.delete(k);
+            }
+            loadedDays.delete(day);
+            ensureDay(day);
+            if (index && !index.includes(day)) { index.push(day); index.sort().reverse(); }
+          }
+        },
+        // Cross-tab claim: a short lease stored under one key so two tabs cannot
+        // start the same file at the same time. Returns false when another tab
+        // holds a live lease. Expired leases are treated as free.
+        claim: function (key, leaseMs = 120000) {
+          const CLAIMS = 'download_claims';
+          const now = Date.now();
+          let claims = {};
+          try { claims = GM_getValue(CLAIMS, {}) || {}; } catch (_) {}
+          // Drop expired entries so the map cannot grow forever.
+          let pruned = false;
+          for (const k of Object.keys(claims)) {
+            if (!claims[k] || claims[k] < now) { delete claims[k]; pruned = true; }
+          }
+          if (claims[key] && claims[key] >= now) {
+            if (pruned) { try { GM_setValue(CLAIMS, claims); } catch (_) {} }
+            return false;
+          }
+          claims[key] = now + leaseMs;
+          try { GM_setValue(CLAIMS, claims); } catch (_) {}
+          return true;
+        },
+        release: function (key) {
+          const CLAIMS = 'download_claims';
+          let claims = {};
+          try { claims = GM_getValue(CLAIMS, {}) || {}; } catch (_) {}
+          if (claims[key] !== undefined) {
+            delete claims[key];
+            try { GM_setValue(CLAIMS, claims); } catch (_) {}
+          }
+        },
+        // Scan every bucket for a post id (rare, user-triggered lookups only).
+        findByPostId: function (postId) {
+          this.load();
+          ensureIndex();
+          const target = String(postId);
+          const out = [];
+          for (const day of index) {
+            let rows;
+            try { rows = GM_getValue(DAY_PREFIX + day, []); } catch (_) { continue; }
+            if (Array.isArray(rows)) rows.forEach(r => { if (String(r.postId) === target) out.push(r); });
+          }
+          return out;
         },
         all: function () {
           this.load();
@@ -3238,12 +3857,76 @@ const TMD = (function () {
       const records = new Map();
       const listeners = new Set();
       const speedSamples = []; // recent {at, bytes:1} completions for an estimated rate
+      let lastProgressEmit = 0; // throttle live byte updates (~200ms)
       let uid = 0, notifierHidden = false, todayDone = 0, todayFailed = 0;
       let thread = 0, failed = 0, notifier, has_failed = false;
       const max_thread = 5, max_retry = 2;
       let launchChain = Promise.resolve(), lastLaunchAt = -Infinity;
       const errorText = error => String(error?.details?.current || error?.error || error?.message || 'DOWNLOAD_FAILED');
+      // Record progress events into the in-memory ring so the settings page can
+      // show which byte fields this manager actually sends.
+      const diagEnv = () => ({
+        mode: (typeof GM_info !== 'undefined' && GM_info && GM_info.downloadMode) || 'unknown',
+        scriptHandler: (typeof GM_info !== 'undefined' && GM_info && GM_info.scriptHandler) || 'unknown',
+        useBlobSave: !!useBlobSave
+      });
+      const diagProgress = (where, event) => {
+        try {
+          const loaded = event ? (event.loaded ?? event.totalSize) : undefined;
+          const total = event ? (event.total ?? event.totalSize) : undefined;
+          diagAdd(Object.assign({kind: 'progress', where}, diagEnv(), {
+            shape: Object.prototype.toString.call(event),
+            keys: event && typeof event === 'object' ? Object.keys(event) : [],
+            loaded: typeof loaded === 'number' ? loaded : null,
+            total: typeof total === 'number' ? total : null,
+            lengthComputable: event ? event.lengthComputable : undefined
+          }));
+        } catch (_) {}
+      };
+      // Live byte progress: GM_download.onprogress really delivers loaded/total
+      // (verified in native mode on Tampermonkey). Compute a smoothed rate and
+      // notify listeners on a throttle — 118 events/s would otherwise repaint
+      // the whole panel on every chunk.
+      const applyBytes = (id, where, event) => {
+        diagProgress(where, event);
+        const record = records.get(id);
+        if (!record || !event || typeof event !== 'object') return;
+        const loaded = event.loaded ?? event.totalSize;
+        const total = event.total ?? event.totalSize;
+        const now = Date.now();
+        if (typeof loaded === 'number') {
+          if (typeof record._lastBytes === 'number' && now > record._lastAt) {
+            const delta = Math.max(0, loaded - record._lastBytes);
+            const instant = delta * 1000 / (now - record._lastAt);
+            record.rate = record.rate ? record.rate * 0.7 + instant * 0.3 : instant;
+          }
+          record._lastBytes = loaded;
+          record._lastAt = now;
+          record.bytes = loaded;
+        }
+        if (typeof total === 'number' && total > 0) {
+          record.bytesTotal = total;
+          if (!record.size) record.size = total;
+        }
+        const t = diagTiming.find(x => x.id === id);
+        if (t && !t.finishAt) {
+          if (typeof record.bytes === 'number') t.bytes = record.bytes;
+          if (record.bytesTotal) t.total = record.bytesTotal;
+        }
+        const pct = record.bytesTotal > 0 && typeof record.bytes === 'number'
+          ? Math.min(100, Math.round(record.bytes / record.bytesTotal * 100)) : 0;
+        record.percent = pct;
+        if (now - lastProgressEmit >= 200) {
+          lastProgressEmit = now;
+          emitProgress(record);
+        }
+      };
       const emit = () => listeners.forEach(fn => { try { fn(); } catch (_) {} });
+      // Byte updates must not rebuild the whole record panel (hundreds of rows)
+      // several times a second — that starves the main thread and can throttle
+      // native-mode downloads. Notify only views that patch in place.
+      const progressListeners = new Set();
+      const emitProgress = record => progressListeners.forEach(fn => { try { fn(record); } catch (_) {} });
       const stamp = (id, state, patch) => {
         const record = records.get(id);
         if (!record) return;
@@ -3254,7 +3937,7 @@ const TMD = (function () {
         if (state === 'done' && !wasDone) speedSamples.push(Date.now());
         // Persist terminal states so the panel keeps its history across reloads.
         if (['done', 'failed', 'cancelled'].includes(state)) {
-          try { mediaDownloader.records.remember(record); } catch (_) {}
+          try { mediaDownloader.records.remember({...record, source: record.source || 'gm'}); } catch (_) {}
         }
         emit();
       };
@@ -3271,6 +3954,7 @@ const TMD = (function () {
               type: task.type || (task.photo ? 'photo' : 'video'),
               tweetUrl: task.tweetUrl || '', photo: !!task.photo,
               state: 'queued', error: '', handle: null, cancelled: false,
+              bytes: 0, bytesTotal: 0, percent: 0, rate: 0,
               createdAt: Date.now(), updatedAt: Date.now()
             };
             tasks.push({...task, id, resolve});
@@ -3340,9 +4024,22 @@ const TMD = (function () {
           return new Promise(resolve => {
             let settled = false, handle, timer;
             const record = records.get(task.id);
+            diagAdd(Object.assign({kind: 'start', name: task.name,
+              url: String(task.url || '').slice(0, 120)}, diagEnv()));
+            const timing = diagTimingStart(task.id, task.name, task.url, 0);
             const finish = result => {
               if (settled) return;
               settled = true;
+              diagAdd(Object.assign({kind: 'finish', ok: !!(result && result.ok),
+                error: result && result.error ? String(result.error) : ''}, diagEnv()));
+              if (result && result.ok && record && record.bytesTotal > 0) {
+                record.bytes = record.bytesTotal;
+                record.percent = 100;
+              }
+              timing.finishAt = Date.now();
+              timing.bytes = (record && record.bytes) || timing.bytes;
+              timing.total = (record && record.bytesTotal) || timing.total;
+              timing.ok = !!(result && result.ok);
               clearTimeout(timer);
               if (record) record.handle = null;
               resolve(result);
@@ -3365,7 +4062,7 @@ const TMD = (function () {
             }
             try {
               handle = GM_download({url: task.url, name: task.name, saveAs: false,
-                onprogress: () => { if (!settled) arm(); },
+                onprogress: event => { if (!settled) arm(); applyBytes(task.id, 'GM_download', event); },
                 onload: () => finish({ok: true}),
                 onerror: error => finish({ok: false, error: errorText(error)}),
                 ontimeout: () => finish({ok: false, error: 'DOWNLOAD_TIMEOUT'})});
@@ -3413,7 +4110,7 @@ const TMD = (function () {
             // Extension-side request: not subject to the page's CORS rules.
             try {
               request = GM_xmlhttpRequest({method: 'GET', url: task.url, responseType: 'blob', anonymous: true,
-                onprogress: progress,
+                onprogress: event => { progress(); applyBytes(task.id, 'GM_xmlhttpRequest', event); },
                 onload: response => {
                   if (response.status >= 200 && response.status < 300) save(response.response);
                   else viaFetch().then(save, () => fail({message: 'HTTP_' + response.status}));
@@ -3466,11 +4163,17 @@ const TMD = (function () {
           listeners.add(fn);
           return () => listeners.delete(fn);
         },
+        subscribeProgress: function (fn) {
+          progressListeners.add(fn);
+          return () => progressListeners.delete(fn);
+        },
         snapshot: function () {
           return Array.from(records.values()).map(r => ({
             id: r.id, name: r.name, postId: r.postId, author: r.author,
             index: r.index, total: r.total, type: r.type, tweetUrl: r.tweetUrl,
             state: r.state, error: r.error, size: r.size || 0, url: r.url || '',
+            bytes: r.bytes || 0, bytesTotal: r.bytesTotal || 0,
+            percent: r.percent || 0, rate: r.rate || 0,
             createdAt: r.createdAt, updatedAt: r.updatedAt
           }));
         },
@@ -3506,6 +4209,11 @@ const TMD = (function () {
           while (speedSamples.length && now - speedSamples[0] > 10000) speedSamples.shift();
           return speedSamples.length / 10;
         },
+        // --- Diagnostics API, read by the settings page ---
+        diagEvents: function () { return diagLog.slice(); },
+        diagTiming: function () { return diagTiming.slice().reverse(); },
+        diagLike: function () { return likeDiag.slice(); },
+        diagClear: function () { diagLog.length = 0; diagTiming.length = 0; likeDiag.length = 0; },
         dismissFile: function (id) {
           if (!records.delete(id)) return false;
           emit();
@@ -3571,25 +4279,25 @@ const TMD = (function () {
         download: 'Download', completed: 'Download Completed', already_downloaded: 'Already downloaded', settings: 'Settings',
         batch_download: 'Batch download', batch_stop: 'Stop batch download', batch_stopping: 'Stopping…', batch_progress: 'Completed {count}',
         batch_done: 'Completed {queued} · Skipped {skipped} · Failed {failed}', batch_stopped_date: 'Stopped before {date}', batch_stopped_skipped: 'Stopped after {count} consecutive skips',
-        dialog: {title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', skip_downloaded: 'Skip already downloaded items', export_history: 'Export records', import_history: 'Import records', history_exported: 'Exported {count} records', history_imported: 'Imported {count} new records and enabled skipping', history_import_failed: 'Could not import this history file', auto_download_on_like: 'Automatically download when liking posts on any page', download_interval: 'Download interval (seconds)', bulk_stop_conditions: 'Batch download stop conditions', stop_before_date: 'Only download posts on or after', consecutive_skip_limit: 'Stop after consecutive skipped items', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern'}
+        dialog: {title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', skip_downloaded: 'Skip already downloaded items', export_history: 'Export records', import_history: 'Import records', history_exported: 'Exported {count} records', history_imported: 'Imported {count} new records and enabled skipping', history_import_failed: 'Could not import this history file', auto_download_on_like: 'Auto-download on like', download_interval: 'Download interval (seconds)', bulk_stop_conditions: 'Batch download stop conditions', stop_before_date: 'Only download posts on or after', consecutive_skip_limit: 'Stop after consecutive skipped items', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern'}
       },
       ja: {
         download: 'ダウンロード', completed: 'ダウンロード完了', already_downloaded: 'ダウンロード済み', settings: '設定',
         batch_download: '一括ダウンロード', batch_stop: '一括ダウンロードを停止', batch_stopping: '停止中…', batch_progress: '{count}件完了',
         batch_done: '完了 {queued} · スキップ {skipped} · 失敗 {failed}', batch_stopped_date: '{date}より前の投稿で停止', batch_stopped_skipped: '{count}件連続スキップで停止',
-        dialog: {title: 'ダウンロード設定', save: '保存', save_history: 'ダウンロード履歴を保存する', clear_history: '(クリア)', clear_confirm: 'ダウンロード履歴を削除する？', skip_downloaded: 'ダウンロード済みをスキップ', export_history: '履歴をエクスポート', import_history: '履歴をインポート', history_exported: '{count}件の履歴をエクスポートしました', history_imported: '{count}件の新しい履歴をインポートし、スキップを有効にしました', history_import_failed: 'この履歴ファイルをインポートできません', auto_download_on_like: 'すべてのページでいいねした投稿を自動ダウンロード', download_interval: 'ダウンロード間隔（秒）', bulk_stop_conditions: '一括ダウンロードの停止条件', stop_before_date: 'この投稿日以降のみダウンロード', consecutive_skip_limit: '連続スキップで停止する件数', show_sensitive: 'センシティブな内容を常に表示する', pattern: 'ファイル名パターン'}
+        dialog: {title: 'ダウンロード設定', save: '保存', save_history: 'ダウンロード履歴を保存する', clear_history: '(クリア)', clear_confirm: 'ダウンロード履歴を削除する？', skip_downloaded: 'ダウンロード済みをスキップ', export_history: '履歴をエクスポート', import_history: '履歴をインポート', history_exported: '{count}件の履歴をエクスポートしました', history_imported: '{count}件の新しい履歴をインポートし、スキップを有効にしました', history_import_failed: 'この履歴ファイルをインポートできません', auto_download_on_like: 'いいね時に自動ダウンロード', download_interval: 'ダウンロード間隔（秒）', bulk_stop_conditions: '一括ダウンロードの停止条件', stop_before_date: 'この投稿日以降のみダウンロード', consecutive_skip_limit: '連続スキップで停止する件数', show_sensitive: 'センシティブな内容を常に表示する', pattern: 'ファイル名パターン'}
       },
       zh: {
         download: '下载', completed: '下载完成', already_downloaded: '已下载', settings: '设置',
         batch_download: '批量下载', batch_stop: '停止批量下载', batch_stopping: '正在停止…', batch_progress: '已完成 {count} 帖',
         batch_done: '已完成 {queued} · 已跳过 {skipped} · 失败 {failed}', batch_stopped_date: '已在早于 {date} 的帖子处停止', batch_stopped_skipped: '连续跳过 {count} 项后停止',
-        dialog: {title: '下载设置', save: '保存', save_history: '保存下载记录', clear_history: '(清除)', clear_confirm: '确认要清除下载记录？', skip_downloaded: '跳过已下载项', export_history: '导出记录', import_history: '导入记录', history_exported: '已导出 {count} 条记录', history_imported: '已导入 {count} 条新记录，并启用跳过', history_import_failed: '无法导入此记录文件', auto_download_on_like: '在所有推文页面点赞时自动下载', download_interval: '下载间隔（秒）', bulk_stop_conditions: '批量下载停止条件', stop_before_date: '仅下载此日期及以后的帖子', consecutive_skip_limit: '连续已下载跳过达到（帖）', show_sensitive: '自动显示敏感的内容', pattern: '文件名格式'}
+        dialog: {title: '下载设置', save: '保存', save_history: '保存下载记录', clear_history: '(清除)', clear_confirm: '确认要清除下载记录？', skip_downloaded: '跳过已下载项', export_history: '导出记录', import_history: '导入记录', history_exported: '已导出 {count} 条记录', history_imported: '已导入 {count} 条新记录，并启用跳过', history_import_failed: '无法导入此记录文件', auto_download_on_like: '点赞时自动下载', download_interval: '下载间隔（秒）', bulk_stop_conditions: '批量下载停止条件', stop_before_date: '仅下载此日期及以后的帖子', consecutive_skip_limit: '连续已下载跳过达到（帖）', show_sensitive: '自动显示敏感的内容', pattern: '文件名格式'}
       },
       'zh-Hant': {
         download: '下載', completed: '下載完成', already_downloaded: '已下載', settings: '設置',
         batch_download: '批量下載', batch_stop: '停止批量下載', batch_stopping: '正在停止…', batch_progress: '已完成 {count} 則',
         batch_done: '已完成 {queued} · 已跳過 {skipped} · 失敗 {failed}', batch_stopped_date: '已在早於 {date} 的帖子處停止', batch_stopped_skipped: '連續跳過 {count} 項後停止',
-        dialog: {title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', skip_downloaded: '跳過已下載項', export_history: '匯出記錄', import_history: '匯入記錄', history_exported: '已匯出 {count} 條記錄', history_imported: '已匯入 {count} 條新記錄，並啟用跳過', history_import_failed: '無法匯入此記錄檔案', auto_download_on_like: '在所有推文頁面點讚時自動下載', download_interval: '下載間隔（秒）', bulk_stop_conditions: '批量下載停止條件', stop_before_date: '僅下載此日期及以後的貼文', consecutive_skip_limit: '連續已下載跳過達到（則）', show_sensitive: '自動顯示敏感的内容', pattern: '文件名規則'}
+        dialog: {title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', skip_downloaded: '跳過已下載項', export_history: '匯出記錄', import_history: '匯入記錄', history_exported: '已匯出 {count} 條記錄', history_imported: '已匯入 {count} 條新記錄，並啟用跳過', history_import_failed: '無法匯入此記錄檔案', auto_download_on_like: '點讚時自動下載', download_interval: '下載間隔（秒）', bulk_stop_conditions: '批量下載停止條件', stop_before_date: '僅下載此日期及以後的貼文', consecutive_skip_limit: '連續已下載跳過達到（則）', show_sensitive: '自動顯示敏感的内容', pattern: '文件名規則'}
       }
     },
     // Panel, progress-stack and settings copy. Kept out of `language` above so
@@ -3607,6 +4315,7 @@ const TMD = (function () {
           retryDay: 'Retry this day', today: 'Today', yesterday: 'Yesterday',
           dateLabel: '{y}-{m}-{d}', itemCount: '{count} items', itemCountOne: '1 item',
           groupTitle: '{done} / {total} completed; the bar judges the newest {recent} records ({meterDone}/{recent})',
+          loadMore: 'Load more ({count} left)', loadOlderDays: 'Load older days ({count} more)',
           state: {queued: 'Queued', running: 'Downloading', retrying: 'Retrying', done: 'Completed', failed: 'Failed', cancelled: 'Cancelled'},
           empty: {
             all: 'No downloads yet',
@@ -3626,11 +4335,24 @@ const TMD = (function () {
           restoreConfirm: 'Restore every setting to its default? They take effect after you click Done.',
           restoreDone: 'Defaults restored. Click Done to apply.',
           cancel: 'Cancel', done: 'Done', saveFailed: 'Could not save: ',
-          sections: {speed: 'Download & speed', naming: 'File naming', filters: 'Batch images', records: 'History', about: 'About'},
-          interval: 'File start interval (seconds)',
-          preferPng: 'Prefer PNG for images (falls back when the source has none)',
+          sections: {speed: 'Download & speed', naming: 'File naming', filters: 'Batch images', records: 'History', diagnostics: 'Diagnostics', about: 'About'},
+          diagnostics: {note: 'Download a large file first, then reopen this page. It shows what the download callbacks actually received — no DevTools needed.',
+            eventCount: 'Events captured', progressCount: 'Progress events', byteFields: 'Events with byte fields',
+            wallSpeed: 'True speed (wall clock)', wallBytes: 'Transferred / elapsed',
+            logOverall: 'Log speed (unreliable)', logRecent: 'Log speed 1.5s (unreliable)', logWindow: 'Log window (bytes / time)',
+            refresh: 'Refresh', refreshed: 'Diagnostics refreshed', copy: 'Copy report', copyLabel: 'Diagnostic report',
+            copied: 'Report copied to clipboard', copyFailed: 'Copy failed — select the text and copy manually',
+            clear: 'Clear log', cleared: 'Diagnostic log cleared',
+            verdictNone: 'No download recorded yet. Download a file, then reopen this page.',
+            verdictNoProgress: 'Download recorded, but no progress callback fired. A byte-based progress bar is not available through this path.',
+            verdictNoBytes: 'Progress fired, but no byte fields (loaded/total). A byte-based progress bar needs a different download path.',
+            verdictBytes: 'Byte fields are available (loaded/total). Real progress and speed can be added to the native downloader.'},
+          interval: 'Start interval [s]',
+          photoConcurrency: 'Concurrency',
+          preferPng: 'Prefer PNG for images [auto fallback if unsupported]',
           sampleUser: 'sample-user', sampleText: 'sample post', preview: 'Preview: ',
           presets: {default: 'Default', simple: 'Simple', authorTime: 'Author + time', dateOnly: 'Date only'},
+          likePages: {on: 'Active: triggers a download', off: 'Off: does not trigger', masterOff: 'Feature is off — enable it with the switch above', home: 'Home', profile: 'Profile', status: 'Post detail', media: 'Media tab', photo: 'Photo viewer', likes: 'Likes history', other: 'Other pages'},
           stopAtPrevious: 'Stop once a batch reaches the last downloaded position',
           confirmRedownload: 'Re-fetch items that were already downloaded',
           clearHistory: 'Clear download history',
@@ -3654,6 +4376,7 @@ const TMD = (function () {
           retryDay: 'この日を再試行', today: '今日', yesterday: '昨日',
           dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 件', itemCountOne: '1 件',
           groupTitle: '{done} / {total} 完了；バーは最新 {recent} 件で計算（{meterDone}/{recent}）',
+          loadMore: 'さらに表示（残り {count}）', loadOlderDays: '過去の日を読み込む（あと {count} 日）',
           state: {queued: '待機中', running: 'ダウンロード中', retrying: '再試行中', done: '完了', failed: '失敗', cancelled: 'キャンセル'},
           empty: {
             all: 'ダウンロード記録はまだありません',
@@ -3673,11 +4396,24 @@ const TMD = (function () {
           restoreConfirm: 'すべての設定を初期値に戻しますか？「完了」を押すと反映されます。',
           restoreDone: '初期値に戻しました。「完了」で反映されます。',
           cancel: 'キャンセル', done: '完了', saveFailed: '保存できませんでした：',
-          sections: {speed: 'ダウンロードと速度', naming: 'ファイル名', filters: '一括画像', records: 'ダウンロード履歴', about: 'このアプリについて'},
-          interval: 'ファイル開始間隔（秒）',
-          preferPng: '画像を PNG で保存する（元画像が対応しない場合は自動で切り替え）',
+          sections: {speed: 'ダウンロードと速度', naming: 'ファイル名', filters: '一括画像', records: 'ダウンロード履歴', diagnostics: '診断ログ', about: 'このアプリについて'},
+          diagnostics: {note: 'まず大きなファイルをダウンロードし、このページを開き直してください。ダウンロードのコールバックが実際に受け取った内容を表示します。開発者ツールは不要です。',
+            eventCount: '記録したイベント', progressCount: '進捗イベント', byteFields: 'バイト情報のあるイベント',
+            wallSpeed: '実測速度（実時間）', wallBytes: '転送量／経過時間',
+            logOverall: 'ログ速度（参考外）', logRecent: 'ログ速度1.5秒（参考外）', logWindow: 'ログ区間（バイト／時間）',
+            refresh: '更新', refreshed: '診断情報を更新しました', copy: 'レポートをコピー', copyLabel: '診断レポート',
+            copied: 'レポートをコピーしました', copyFailed: 'コピーできませんでした。テキストを選択して手動でコピーしてください',
+            clear: 'ログを消去', cleared: '診断ログを消去しました',
+            verdictNone: 'まだダウンロード記録がありません。ファイルをダウンロードしてからこのページを開き直してください。',
+            verdictNoProgress: 'ダウンロードは記録されましたが、進捗コールバックが呼ばれませんでした。この経路ではバイト単位の進捗は利用できません。',
+            verdictNoBytes: '進捗は呼ばれましたが、バイト情報（loaded/total）がありません。別のダウンロード経路が必要です。',
+            verdictBytes: 'バイト情報（loaded/total）が利用できます。ネイティブダウンローダーに実の進捗と速度を追加できます。'},
+          interval: '開始間隔 [s]',
+          photoConcurrency: '並列数',
+          preferPng: '画像を優先的に PNG で保存 [非対応時は自動で切り替え]',
           sampleUser: 'サンプルユーザー', sampleText: 'サンプル投稿', preview: '例：',
           presets: {default: '既定', simple: 'シンプル', authorTime: '投稿者＋時刻', dateOnly: '日付のみ'},
+          likePages: {on: '有効：ダウンロードを実行', off: '無効：実行しない', masterOff: '機能はオフです — 上のスイッチで有効にしてください', home: 'ホーム', profile: 'プロフィール', status: '投稿詳細', media: 'メディア', photo: '写真ビューア', likes: 'いいね履歴', other: 'その他のページ'},
           stopAtPrevious: '前回のダウンロード位置に達したら停止',
           confirmRedownload: 'ダウンロード済みの項目を再取得する',
           clearHistory: 'ダウンロード履歴を消去',
@@ -3701,6 +4437,7 @@ const TMD = (function () {
           retryDay: '重试本日', today: '今天', yesterday: '昨天',
           dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 项', itemCountOne: '1 项',
           groupTitle: '{done} / {total} 已完成；彩色条按最近 {recent} 条计算（{meterDone}/{recent}）',
+          loadMore: '加载更多（剩余 {count} 条）', loadOlderDays: '加载更早的日期（还有 {count} 天）',
           state: {queued: '排队中', running: '下载中', retrying: '重试中', done: '已完成', failed: '失败', cancelled: '已取消'},
           empty: {
             all: '还没有下载记录',
@@ -3720,11 +4457,24 @@ const TMD = (function () {
           restoreConfirm: '恢复所有设置为默认值？点击「完成」后才会生效。',
           restoreDone: '已恢复默认，点击「完成」后生效',
           cancel: '取消', done: '完成', saveFailed: '保存失败：',
-          sections: {speed: '下载与速度', naming: '文件命名', filters: '批量图片', records: '下载记录', about: '关于'},
-          interval: '文件启动间隔（秒）',
-          preferPng: '图片优先保存为 PNG（源图不支持时自动回退）',
+          sections: {speed: '下载与速度', naming: '文件命名', filters: '批量图片', records: '下载记录', diagnostics: '日志诊断', about: '关于'},
+          diagnostics: {note: '请先下载一个大文件，再重新打开本页。这里会显示下载回调实际收到的内容，无需打开开发者工具。',
+            eventCount: '已记录事件', progressCount: '进度事件', byteFields: '含字节信息的事件',
+            wallSpeed: '真实速度（墙钟时间）', wallBytes: '已传字节 / 耗时',
+            logOverall: '日志测速（不可靠）', logRecent: '日志测速·近1.5秒（不可靠）', logWindow: '日志区间（字节 / 时间）',
+            refresh: '刷新', refreshed: '诊断信息已刷新', copy: '复制报告', copyLabel: '诊断报告',
+            copied: '报告已复制到剪贴板', copyFailed: '复制失败，请手动选中文本复制',
+            clear: '清空日志', cleared: '诊断日志已清空',
+            verdictNone: '还没有下载记录。请先下载一个文件，再重新打开本页。',
+            verdictNoProgress: '已有下载记录，但没有触发进度回调。这条路径无法提供字节级进度。',
+            verdictNoBytes: '进度回调触发了，但没有字节信息（loaded/total）。需要换一条下载路径。',
+            verdictBytes: '字节信息（loaded/total）可用，可以给原生下载器加上真实进度和速率。'},
+          interval: '启动间隔[S]',
+          photoConcurrency: '并发数量',
+          preferPng: '图片优先保存为PNG[不支持时自动回退]',
           sampleUser: '示例用户', sampleText: '示例推文', preview: '示例：',
           presets: {default: '默认', simple: '简洁', authorTime: '作者+时间', dateOnly: '仅日期'},
+          likePages: {on: '已启用：点赞会触发下载', off: '已关闭：不触发', masterOff: '功能已关闭 —— 请用上方总开关启用', home: '主页', profile: '个人页', status: '帖子详情', media: '媒体页', photo: '照片详情', likes: '喜欢列表', other: '其他页面'},
           stopAtPrevious: '下载到上次下载位置即停止',
           confirmRedownload: '已下载项是否重新拉取',
           clearHistory: '清除下载记录',
@@ -3748,6 +4498,7 @@ const TMD = (function () {
           retryDay: '重試本日', today: '今天', yesterday: '昨天',
           dateLabel: '{y}年{m}月{d}日', itemCount: '{count} 項', itemCountOne: '1 項',
           groupTitle: '{done} / {total} 已完成；彩色條依最近 {recent} 筆計算（{meterDone}/{recent}）',
+          loadMore: '載入更多（剩餘 {count} 筆）', loadOlderDays: '載入更早的日期（還有 {count} 天）',
           state: {queued: '排隊中', running: '下載中', retrying: '重試中', done: '已完成', failed: '失敗', cancelled: '已取消'},
           empty: {
             all: '還沒有下載記錄',
@@ -3767,11 +4518,24 @@ const TMD = (function () {
           restoreConfirm: '將所有設定恢復為預設值？點擊「完成」後才會生效。',
           restoreDone: '已恢復預設，點擊「完成」後生效',
           cancel: '取消', done: '完成', saveFailed: '儲存失敗：',
-          sections: {speed: '下載與速度', naming: '檔案命名', filters: '批次圖片', records: '下載記錄', about: '關於'},
-          interval: '檔案啟動間隔（秒）',
-          preferPng: '圖片優先儲存為 PNG（來源圖不支援時自動退回）',
+          sections: {speed: '下載與速度', naming: '檔案命名', filters: '批次圖片', records: '下載記錄', diagnostics: '日誌診斷', about: '關於'},
+          diagnostics: {note: '請先下載一个大檔案，再重新開啟本頁。這裡會顯示下載回呼實際收到的內容，無需開啟開發者工具。',
+            eventCount: '已記錄事件', progressCount: '進度事件', byteFields: '含位元組資訊的事件',
+            wallSpeed: '真實速度（牆鐘時間）', wallBytes: '已傳位元組／耗時',
+            logOverall: '日誌測速（不可靠）', logRecent: '日誌測速·近1.5秒（不可靠）', logWindow: '日誌區間（位元組／時間）',
+            refresh: '重新整理', refreshed: '診斷資訊已重新整理', copy: '複製報告', copyLabel: '診斷報告',
+            copied: '報告已複製到剪貼簿', copyFailed: '複製失敗，請手動選取文字複製',
+            clear: '清空日誌', cleared: '診斷日誌已清空',
+            verdictNone: '還沒有下載記錄。請先下載一個檔案，再重新開啟本頁。',
+            verdictNoProgress: '已有下載記錄，但沒有觸發進度回呼。這條路徑無法提供位元組級進度。',
+            verdictNoBytes: '進度回呼觸發了，但沒有位元組資訊（loaded/total）。需要換一條下載路徑。',
+            verdictBytes: '位元組資訊（loaded/total）可用，可以給原生下載器加上真實進度和速率。'},
+          interval: '啟動間隔[S]',
+          photoConcurrency: '並行數量',
+          preferPng: '圖片優先儲存為PNG[不支援時自動退回]',
           sampleUser: '範例使用者', sampleText: '範例貼文', preview: '範例：',
           presets: {default: '預設', simple: '簡潔', authorTime: '作者＋時間', dateOnly: '僅日期'},
+          likePages: {on: '已啟用：點讚會觸發下載', off: '已關閉：不觸發', masterOff: '功能已關閉 —— 請用上方總開關啟用', home: '主頁', profile: '個人頁', status: '貼文詳情', media: '媒體頁', photo: '照片詳情', likes: '喜歡列表', other: '其他頁面'},
           stopAtPrevious: '下載到上次下載位置即停止',
           confirmRedownload: '已下載項目是否重新拉取',
           clearHistory: '清除下載記錄',
@@ -4031,7 +4795,7 @@ a.xmd-about-art {cursor:pointer;}
 .tmd-settings input[type=checkbox]::after {content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:transform var(--xmd-dur) var(--xmd-ease);}
 .tmd-settings input[type=checkbox]:checked {background:var(--xmd-accent);border-color:var(--xmd-accent);}
 .tmd-settings input[type=checkbox]:checked::after {transform:translateX(16px);}
-.tmd-settings input[type=number],.tmd-settings input[type=date] {width:150px;max-width:48%;flex:none;background:var(--xmd-surface-2);color:var(--xmd-ink);border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);padding:8px 10px;transition:border-color var(--xmd-dur) var(--xmd-ease);}
+.tmd-settings input[type=number],.tmd-settings input[type=date] {width:75px;max-width:24%;flex:none;background:var(--xmd-surface-2);color:var(--xmd-ink);border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);padding:8px 10px;transition:border-color var(--xmd-dur) var(--xmd-ease);}
 .tmd-settings input[type=number]:focus,.tmd-settings input[type=date]:focus {border-color:var(--xmd-accent);outline:none;}
 .tmd-settings input:disabled {opacity:.45;}
 .tmd-settings textarea {display:block;box-sizing:border-box;width:100%;min-height:88px;resize:vertical;background:var(--xmd-surface-2);color:var(--xmd-ink);border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);padding:11px 12px;font:12px/1.6 var(--xmd-mono);transition:border-color var(--xmd-dur) var(--xmd-ease);}
@@ -4049,6 +4813,26 @@ a.xmd-about-art {cursor:pointer;}
 .tmd-settings-feedback > span {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .tmd-settings-feedback svg {width:14px;height:14px;flex:none;}
 .tmd-settings [hidden] {display:none !important;}
+/* --- Auto-download-on-like page chips (two states, always visible) --- */
+.xmd-like-chips {display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px;padding:7px 8px;border-radius:var(--xmd-r-sm);background:var(--xmd-surface-2);box-shadow:inset 0 1px 2px rgba(0,0,0,.07),inset 0 0 0 1px var(--xmd-line-soft);}
+.xmd-like-chip {border:1px solid var(--xmd-line);border-radius:var(--xmd-r-pill);background:var(--xmd-surface-2);color:var(--xmd-ink-2);font:inherit;font-size:11.5px;line-height:1;padding:6px 12px;cursor:pointer;white-space:nowrap;transition:background var(--xmd-dur) var(--xmd-ease),color var(--xmd-dur) var(--xmd-ease),border-color var(--xmd-dur) var(--xmd-ease);}
+.xmd-like-chip:hover {border-color:var(--xmd-ink-3);color:var(--xmd-ink);}
+.xmd-like-chip.is-on {background:var(--xmd-accent-soft);border-color:var(--xmd-accent);color:var(--xmd-accent);font-weight:600;}
+.xmd-like-chip.is-on:hover {background:var(--xmd-accent);color:#fff;}
+.xmd-like-chip.is-off {background:var(--xmd-surface-2);border-color:var(--xmd-line);color:var(--xmd-ink-3);}
+.xmd-like-chip:focus-visible {outline:2px solid var(--xmd-accent-ring);outline-offset:2px;}
+/* Master off: the row reads as inactive (grey) but stays clickable. */
+.xmd-like-chips.is-muted .xmd-like-chip {opacity:.55;filter:grayscale(1);}
+.xmd-like-chips.is-muted .xmd-like-chip.is-on {background:var(--xmd-surface-3);border-color:var(--xmd-line);color:var(--xmd-ink-2);font-weight:400;}
+.xmd-like-chips.is-muted .xmd-like-chip.is-on:hover {background:var(--xmd-surface-3);color:var(--xmd-ink);}
+.xmd-like-chips.is-muted .xmd-like-chip.is-off {background:var(--xmd-surface-2);border-color:var(--xmd-line-soft);color:var(--xmd-ink-3);}
+/* --- Download diagnostics (temporary) --- */
+.xmd-diag-table {border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);overflow:hidden;margin-bottom:10px;}
+.xmd-diag-table .xmd-about-row {margin:0;padding:8px 12px;}
+.xmd-diag-table .xmd-about-row + .xmd-about-row {border-top:1px solid var(--xmd-line-soft);}
+.xmd-diag-verdict {font-size:12px;line-height:1.6;padding:10px 12px;margin-bottom:12px;border-radius:var(--xmd-r-sm);background:var(--xmd-surface-2);color:var(--xmd-ink-2);border-left:3px solid var(--xmd-ink-3);}
+.xmd-diag-verdict[data-verdict="ok"] {background:var(--xmd-success-soft);color:var(--xmd-success);border-left-color:var(--xmd-success);}
+.tmd-settings-section textarea[readonly] {min-height:150px;background:var(--xmd-surface-2);}
 
 /* --- Redownload confirmation dialog --- */
 dialog.tmd-redownload {width:min(420px,calc(100vw - 24px));max-height:min(560px,calc(100vh - 40px));
@@ -4162,6 +4946,9 @@ dialog.tmd-redownload::backdrop {background:rgba(15,20,25,.45);}
 .xmd-progress-item .xp-foot {display:flex;align-items:center;gap:8px;margin-top:7px;}
 .xmd-progress-item .xp-bar {position:relative;flex:1;min-width:0;height:4px;border-radius:999px;background:var(--xmd-surface-3);overflow:hidden;}
 .xmd-progress-item .xp-fill {position:absolute;inset:0;width:35%;border-radius:999px;background:var(--xmd-accent);transform-origin:left;animation:xmd-progress-slide 1.1s ease-in-out infinite;}
+/* Real byte progress: a steady width driven by loaded/total instead of the slide. */
+.xmd-progress-item.xmd-has-bytes .xp-fill {animation:none;transition:width var(--xmd-dur) linear;}
+.xmd-progress-item.xmd-has-bytes .xp-pct {color:var(--xmd-accent);font-weight:600;}
 .xmd-progress-item .xp-actions {display:flex;gap:4px;flex:none;}
 .xmd-progress-item .xp-actions button {width:24px;height:22px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--xmd-line);background:var(--xmd-surface);color:var(--xmd-ink-2);border-radius:var(--xmd-r-sm);font:inherit;font-size:11px;padding:0;cursor:pointer;line-height:1;}
 .xmd-progress-item .xp-actions button svg {width:13px;height:13px;}
@@ -4290,6 +5077,11 @@ html.xmd-visual-simple .xmd-confetti {display:none;}
 .xmd-dock-panel .xmd-grip-sw {left:0;bottom:0;cursor:nesw-resize;}
 .xmd-dock-panel .xmd-grip-se {right:0;bottom:0;cursor:nwse-resize;}
 .xmd-dock-panel.dragging,.xmd-dock-panel.resizing {transition:none;user-select:none;}
+/* During a drag the panel changes width/height every frame. Promote it to its
+   own layer and contain its layout so the browser does not reflow the page or
+   repaint unrelated overlays. */
+.xmd-dock-panel.dragging,.xmd-dock-panel.resizing {contain:layout paint;will-change:width,height;}
+.xmd-dock-panel.dragging .xmd-dock-list,.xmd-dock-panel.resizing .xmd-dock-list {contain:layout paint;}
 .xmd-dock-panel.open {transform:scale(1) translateY(0);opacity:1;visibility:visible;pointer-events:auto;transition:transform var(--xmd-dur) var(--xmd-ease),opacity var(--xmd-dur) var(--xmd-ease),visibility 0s;}
 html.xmd-visual-simple .xmd-dock-panel {transition-duration:100ms;}
 /* cursor:move = drag handle; extra right padding leaves room for the close ✕. */
@@ -4321,8 +5113,12 @@ html.xmd-visual-simple .xmd-dock-panel {transition-duration:100ms;}
 .xmd-dock-filters button.f-failed.active {background:var(--xmd-danger-soft);color:var(--xmd-danger);}
 .xmd-dock-filters button.f-done.active {background:var(--xmd-success-soft);color:var(--xmd-success);}
 .xmd-dock-sort {flex:none;border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);background:var(--xmd-surface);color:var(--xmd-ink-2);font:inherit;font-size:12px;padding:4px 6px;}
-.xmd-dock-list {flex:1;min-height:80px;overflow:auto;padding:10px;background:var(--xmd-surface-2);}
+.xmd-dock-list {flex:1;min-height:80px;overflow:auto;padding:10px;background:var(--xmd-surface-2);contain:layout paint;}
 /* Empty state as a white card on the grey canvas, matching the group cards. */
+/* Paged list footers: one inside a day group, one at the end of the list. */
+.xmd-group-more,.xmd-dock-moredays {display:block;width:100%;margin:6px 0 2px;padding:9px 12px;border:1px dashed var(--xmd-line);border-radius:var(--xmd-r-sm);background:transparent;color:var(--xmd-ink-2);font:inherit;font-size:11.5px;cursor:pointer;text-align:center;transition:border-color var(--xmd-dur) var(--xmd-ease),color var(--xmd-dur) var(--xmd-ease);}
+.xmd-group-more:hover,.xmd-dock-moredays:hover {border-color:var(--xmd-accent);color:var(--xmd-accent);}
+.xmd-dock-moredays {margin-top:10px;}
 .xmd-dock-empty {background:var(--xmd-surface);border:1px solid var(--xmd-line);border-radius:var(--xmd-r-sm);
   box-shadow:var(--xmd-e1);padding:34px 20px;text-align:center;}
 .xmd-dock-empty .e-ico {display:inline-flex;color:var(--xmd-g-400);margin-bottom:10px;}
@@ -4350,7 +5146,12 @@ html.xmd-visual-simple .xmd-dock-panel {transition-duration:100ms;}
 .xmd-dock-group.collapsed .xmd-dock-rows {display:none;}
 /* Row grid: icon | name(flex) | badge stack | delete. State and size share one
    right-aligned column so the badges line up vertically across rows. */
-.xmd-dock-row {display:grid;grid-template-columns:16px minmax(0,1fr) auto 22px;align-items:center;gap:9px;padding:0 12px;height:44px;}
+.xmd-dock-row {display:grid;grid-template-columns:16px minmax(0,1fr) auto 22px;align-items:center;gap:9px;padding:0 12px;height:44px;
+  /* Native virtualization: rows outside the scroll viewport skip layout and
+     paint entirely, which is what makes resizing the panel with hundreds of
+     rows cheap. 44px matches the fixed row height so scroll position stays
+     stable while a row is skipped. */
+  content-visibility:auto;contain-intrinsic-size:auto 44px;}
 .xmd-dock-row + .xmd-dock-row {border-top:1px solid var(--xmd-line-soft);}
 .xmd-dock-row:hover {background:var(--xmd-surface-2);}
 .xmd-dock-row .ficon {width:16px;height:16px;flex:none;color:var(--xmd-ink-3);}
@@ -4438,6 +5239,27 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         return mediaDownloader.strings().progress.state[state] || state;
       }
 
+      // A finished notification must always be removed, even if the very first
+      // render already sees the terminal state (common with parallel batches,
+      // where running→done can happen between two coalesced renders).
+      function scheduleDismiss(item, id) {
+        if (item.timer) return;
+        item.timer = setTimeout(() => {
+          item.node.classList.add('fading');
+          setTimeout(() => {
+            item.node.remove();
+            items.delete(id);
+            closed.add(id); // finished notifications stay closed
+          }, 600);
+        }, 900);
+      }
+
+      const formatRate = bytesPerSec => {
+        const n = Number(bytesPerSec);
+        if (!n || n <= 0) return '';
+        return formatBytes(n) + '/s';
+      };
+
       function makeBar(row) {
         const node = document.createElement('div');
         node.className = 'xmd-progress-item';
@@ -4518,7 +5340,9 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           let item = items.get(row.id);
           if (!item) {
             const built = makeBar(row);
-            item = {node: built.node, updateActions: built.updateActions, state: row.state, timer: null};
+            // No initial state: force the transition block below to run on the
+            // first render, so a bar first seen as done still gets dismissed.
+            item = {node: built.node, updateActions: built.updateActions, state: null, timer: null};
             items.set(row.id, item);
             host.appendChild(item.node);
           }
@@ -4528,31 +5352,62 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
             item.node.dataset.state = row.state;
             item.updateActions(row.state);
             pctNode.textContent = stateLabel(row.state);
+            if (row.state !== 'done' && item.timer) {
+              clearTimeout(item.timer); // a revived bar must not keep a stale dismissal
+              item.timer = null;
+            }
             if (row.state === 'done') {
               // Green first, then fade out after a short beat.
-              item.timer = setTimeout(() => {
-                item.node.classList.add('fading');
-                setTimeout(() => {
-                  item.node.remove();
-                  items.delete(row.id);
-                  closed.add(row.id); // finished notifications stay closed
-                }, 600);
-              }, 900);
+              scheduleDismiss(item, row.id);
             } else if (row.state === 'failed') {
               pctNode.textContent = row.error ? P().failPrefix + row.error : P().failed;
             }
           }
-          // Running photo batches show live n/total progress.
-          if (row.total > 0 && ['running', 'queued', 'retrying'].includes(row.state)) {
-            pctNode.textContent = `${row.index}/${row.total}`;
+          // Byte-level progress when the download path reports it. Otherwise
+          // fall back to the item counter (photo batches) or the state text.
+          const fillNode = item.node.querySelector('.xp-fill');
+          const active = ['running', 'retrying'].includes(row.state);
+          if (active && row.bytesTotal > 0 && row.bytes > 0) {
+            const pct = Math.min(100, Math.round(row.bytes / row.bytesTotal * 100));
+            const rate = formatRate(row.rate);
+            pctNode.textContent = pct + '%' + (rate ? ' · ' + rate : '');
+            pctNode.title = formatBytes(row.bytes) + ' / ' + formatBytes(row.bytesTotal);
+            fillNode.style.width = pct + '%';
+            fillNode.style.animation = 'none';
+            item.node.classList.add('xmd-has-bytes');
+          } else {
+            fillNode.style.width = '';
+            fillNode.style.animation = '';
+            item.node.classList.remove('xmd-has-bytes');
+            if (row.total > 0 && ['running', 'queued', 'retrying'].includes(row.state)) {
+              pctNode.textContent = `${row.index}/${row.total}`;
+            }
           }
         });
+      }
+
+      // In-place byte update for a single bar — no full render.
+      function patch(record) {
+        if (!host) return;
+        const item = items.get(record.id);
+        if (!item || closed.has(record.id)) return;
+        if (!record.bytesTotal || !record.bytes) return;
+        const pct = Math.min(100, Math.round(record.bytes / record.bytesTotal * 100));
+        const rate = formatRate(record.rate);
+        const pctNode = item.node.querySelector('.xp-pct');
+        const fillNode = item.node.querySelector('.xp-fill');
+        pctNode.textContent = pct + '%' + (rate ? ' · ' + rate : '');
+        pctNode.title = formatBytes(record.bytes) + ' / ' + formatBytes(record.bytesTotal);
+        fillNode.style.width = pct + '%';
+        fillNode.style.animation = 'none';
+        item.node.classList.add('xmd-has-bytes');
       }
 
       return {
         init: function () {
           ensure();
           downloader.subscribe(render);
+          downloader.subscribeProgress(patch);
           photoTasks.subscribe(render);
           render();
         }
@@ -4575,6 +5430,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
       const downloader = mediaDownloader.downloader;
       let dock, panel, listNode, filterButtons = [], filter = 'all', sortKey = 'recent', open = false;
       const collapsed = new Set();
+      const collapsedTouched = new Set(); // days the user toggled themselves
       let clickAway, suppressClickAway = false;
       // Overlays that belong to the suite itself. Interacting with any of them
       // must not count as "clicked outside the panel", otherwise opening the
@@ -4640,6 +5496,21 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
       function bindDrag(target, mode) {
         if (!target || !panel) return;
         let startX = 0, startY = 0, startRect = null, active = false;
+        let pending = null, rafId = 0;
+        // Coalesce pointermove bursts into one layout write per animation frame.
+        // Without this the width/height rewrite (and its reflow) runs many times
+        // per frame, which is what makes dragging a long list stutter.
+        const flush = () => {
+          rafId = 0;
+          if (!pending) return;
+          const next = pending;
+          pending = null;
+          applyLayout(next, false);
+        };
+        const queueLayout = next => {
+          pending = next;
+          if (!rafId) rafId = requestAnimationFrame(flush);
+        };
         const onMove = event => {
           if (!active) return;
           const dx = event.clientX - startX;
@@ -4659,11 +5530,13 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
             if (w < MIN_W) { if (mode.includes('w')) x = startRect.x + (startRect.w - MIN_W); w = MIN_W; }
             if (h < MIN_H) { if (mode.includes('s')) y = startRect.y - (startRect.h - MIN_H); h = MIN_H; }
           }
-          applyLayout({x, y, w, h}, false);
+          queueLayout({x, y, w, h});
         };
         const onUp = () => {
           if (!active) return;
           active = false;
+          if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+          if (pending) { const next = pending; pending = null; applyLayout(next, false); }
           panel.classList.remove('dragging', 'resizing');
           document.removeEventListener('pointermove', onMove);
           document.removeEventListener('pointerup', onUp);
@@ -4754,8 +5627,19 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         });
         window.addEventListener('resize', () => { if (open) position(); });
         downloader.subscribe(render);
+        downloader.subscribeProgress(record => {
+          if (!open || !record.bytesTotal || !record.bytes) return;
+          const key = mediaDownloader.records.keyOf(record);
+          const row = listNode.querySelector('[data-key="' + CSS.escape(key) + '"]');
+          const state = row && row.querySelector('.fstate');
+          if (!state) return;
+          const pct = Math.min(100, Math.round(record.bytes / record.bytesTotal * 100));
+          state.textContent = pct + '%' + (record.rate > 0 ? ' · ' + formatBytes(record.rate) + '/s' : '');
+        });
         photoTasks.subscribe(render);
         document.addEventListener('xmd-history-changed', render);
+        // Another tab's download finished and wrote to storage.
+        document.addEventListener('xmd-records-external', render);
         document.addEventListener('xmd-size-ready', render);
         render();
         return true;
@@ -4843,9 +5727,18 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         panel.appendChild(bar);
       }
 
+      // How many day buckets the panel keeps in memory, and how many rows of a
+      // single day are rendered before "load more". Both bound the work a single
+      // render does, so history can grow without slowing today's view.
+      const DAYS_PER_PAGE = 7;
+      const ROWS_PER_PAGE = 300;
+      let loadedDays = DAYS_PER_PAGE;
+      const groupLimits = new Map(); // day -> rendered row limit
+
       function visibleRecords() {
         // Live in-memory tasks (fresh state) merged with persisted file records
         // (survive reloads). In-memory wins on the same key.
+        mediaDownloader.records.ensureRecent(loadedDays);
         const live = downloader.snapshot().concat(photoTasks.snapshot());
         const seen = new Set(live.map(r => mediaDownloader.records.keyOf(r)));
         const saved = mediaDownloader.records.all().filter(r => !seen.has(r.key));
@@ -4960,7 +5853,14 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           if (!groups.has(key)) groups.set(key, []);
           groups.get(key).push(row);
         });
+        const todayKeyForGroups = dayOf(Date.now());
         groups.forEach((items, key) => {
+          // Past days start collapsed: only today is expanded by default, so a
+          // long history costs nothing until the user opens a specific day.
+          if (!collapsedTouched.has(key) && !collapsed.has(key) && key !== todayKeyForGroups) {
+            collapsed.add(key);
+            collapsedTouched.add(key);
+          }
           const doneCount = items.filter(r => r.state === 'done').length;
           const hasProblem = items.some(r => r.state === 'failed' || r.state === 'cancelled');
           const group = make('div', 'xmd-dock-group' + (collapsed.has(key) ? ' collapsed' : ''));
@@ -4995,13 +5895,22 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
                 if (!['failed', 'cancelled'].includes(item.state)) return;
                 const id = String(item.id);
                 if (id.startsWith('p:')) {
-                  if (item.url) {
-                    mediaDownloader.records.forget(id.slice(2));
+                  if (!item.url) return;
+                  const pkey = id.slice(2);
+                  if (!mediaDownloader.records.claim('retry:' + pkey)) return;
+                  if (isPhotoRecord(item)) {
+                    mediaDownloader.records.forget(pkey);
+                    pngDownloader.retryPhoto(item)
+                      .catch(error => console.warn('[X 媒体下载套件] 原图重试失败', item.url, error))
+                      .finally(() => mediaDownloader.records.release('retry:' + pkey));
+                  } else {
+                    mediaDownloader.records.forget(pkey);
                     downloader.add({
                       url: item.url, name: item.name, key: item.name, photo: item.type !== 'video',
                       postId: item.postId, author: item.author, index: item.index, total: item.total,
                       type: item.type, tweetUrl: item.tweetUrl
                     });
+                    mediaDownloader.records.release('retry:' + pkey);
                   }
                 } else if (/^photo-/.test(id)) photoTasks.resume(id);
                 else downloader.retryFile(id);
@@ -5013,14 +5922,42 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
           right.appendChild(frac);
           headRow.addEventListener('click', () => {
             if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
+            collapsedTouched.add(key); // the user's choice wins over the default
             group.classList.toggle('collapsed');
           });
           group.appendChild(headRow);
           const rowsNode = make('div', 'xmd-dock-rows');
-          items.forEach(item => rowsNode.appendChild(renderRow(item)));
+          // Render only the first N rows of a day; a "load more" row appends the
+          // rest in chunks so one huge day cannot build thousands of nodes.
+          const limit = groupLimits.get(key) || ROWS_PER_PAGE;
+          const shown = items.slice(0, limit);
+          shown.forEach(item => rowsNode.appendChild(renderRow(item)));
+          if (items.length > shown.length) {
+            const more = make('button', 'xmd-group-more',
+              S().loadMore.replace('{count}', items.length - shown.length));
+            more.type = 'button';
+            more.addEventListener('click', event => {
+              event.stopPropagation();
+              groupLimits.set(key, limit + ROWS_PER_PAGE);
+              render();
+            });
+            rowsNode.appendChild(more);
+          }
           group.appendChild(rowsNode);
           listNode.appendChild(group);
         });
+        // Offer more history only when the index actually holds older days.
+        const totalDays = mediaDownloader.records.dayCount();
+        if (totalDays > loadedDays) {
+          const moreDays = make('button', 'xmd-dock-moredays',
+            S().loadOlderDays.replace('{count}', totalDays - loadedDays));
+          moreDays.type = 'button';
+          moreDays.addEventListener('click', () => {
+            loadedDays += DAYS_PER_PAGE;
+            render();
+          });
+          listNode.appendChild(moreDays);
+        }
       }
 
       // Two-way history sync: download_history marks posts whose media is fully
@@ -5031,22 +5968,42 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         // A post still counts as present if any live record OR any persisted
         // record for it remains; only then does its history marker survive.
         const live = downloader.snapshot().some(r => r.postId === postId);
-        const saved = mediaDownloader.records.all().some(r => r.postId === postId);
+        const saved = mediaDownloader.records.findByPostId(postId).length > 0;
         if (!live && !saved && mediaDownloader.history.has(postId)) mediaDownloader.history.remove(postId);
       }
 
       // Re-submit a failed/paused record through the right pipeline.
+      // How the record was produced. Newer records carry `source`; older ones
+      // predate the field, so infer: the photo path stored a bare
+      // pbs.twimg.com/media/... base with no query, the video path keeps params.
+      function isPhotoRecord(item) {
+        if (item.source) return item.source === 'photo';
+        const url = String(item.url || '');
+        return item.type !== 'video' && /^https:\/\/pbs\.twimg\.com\/media\//.test(url) && !url.includes('?');
+      }
+
       function retryRecord(item) {
         const id = String(item.id);
         if (id.startsWith('p:')) {
-          // Persisted-only record: re-submit through the normal download path.
+          // Persisted-only record (survived a reload). Route it back through the
+          // pipeline that created it.
           if (!item.url) return;
-          mediaDownloader.records.forget(id.slice(2));
-          downloader.add({
-            url: item.url, name: item.name, key: item.name, photo: item.type !== 'video',
-            postId: item.postId, author: item.author, index: item.index, total: item.total,
-            type: item.type, tweetUrl: item.tweetUrl
-          });
+          const key = id.slice(2);
+          // Another tab may already be re-fetching this exact file.
+          if (!mediaDownloader.records.claim('retry:' + key)) return;
+          if (isPhotoRecord(item)) {
+            mediaDownloader.records.forget(key);
+            pngDownloader.retryPhoto(item)
+              .catch(error => console.warn('[X 媒体下载套件] 原图重试失败', item.url, error))
+              .finally(() => mediaDownloader.records.release('retry:' + key));
+          } else {
+            mediaDownloader.records.forget(key);
+            downloader.add({
+              url: item.url, name: item.name, key: item.name, photo: item.type !== 'video',
+              postId: item.postId, author: item.author, index: item.index, total: item.total,
+              type: item.type, tweetUrl: item.tweetUrl
+            });
+          }
         } else if (id.startsWith('photo-')) {
           photoTasks.resume(id);
         } else {
@@ -5057,6 +6014,7 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
 
       function renderRow(item) {
         const row = make('div', 'xmd-dock-row');
+        row.dataset.key = mediaDownloader.records.keyOf(item);
         const isPhoto = String(item.id).startsWith('photo-');
 
         // 1) Type icon
@@ -5090,7 +6048,12 @@ li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
         // badge: its size already proves it, and 97 green pills would drown the
         // two rows that actually failed. Quiet state = the default.
         const showBadge = item.state !== 'done';
-        const state = make('span', 'fstate st-' + item.state, S().state[item.state] || item.state);
+        let stateText = S().state[item.state] || item.state;
+        if (['running', 'retrying'].includes(item.state) && item.bytesTotal > 0 && item.bytes > 0) {
+          stateText = Math.min(100, Math.round(item.bytes / item.bytesTotal * 100)) + '%';
+          if (item.rate > 0) stateText += ' · ' + formatBytes(item.rate) + '/s';
+        }
+        const state = make('span', 'fstate st-' + item.state, stateText);
         if (!showBadge) state.hidden = true;
 
         // 4) Size or the state-appropriate action (resume / cancel).
